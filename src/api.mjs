@@ -128,7 +128,37 @@ export class FigFile {
       if (!n.name.toLowerCase().includes(q) && !text.toLowerCase().includes(q)) continue;
       const path = doc.ancestors(n);
       out.push({ id: idOf(n), type: n.type, name: n.name, text: text && text !== n.name ? text.slice(0, 120) : undefined, page: path[0]?.name, frame: path.find((p, i) => i > 0 && ['FRAME', 'SYMBOL'].includes(p.type) && p !== n)?.name, path: path.slice(1, -1).map(p => p.name).join(' / ') });
-      if (out.length >= limit) break;
+      if (out.length >= limit) return out;
+    }
+    // Text inside instances comes from component properties and overrides ("Select module" on a
+    // Button): search the resolved text of every top-level instance (ids are Figma instance paths)
+    if (!types || types.includes('TEXT')) {
+      const conv = new Converter(doc);
+      const seen = new Set(out.map(o => o.text));
+      const tops = doc.nodes.filter(n => n.type === 'INSTANCE' && !doc.isInternal(n) && !doc.ancestors(n).slice(0, -1).some(a => a.type === 'INSTANCE' || a.type === 'SYMBOL'));
+      const walk = (raw, ctx, top, depth) => {
+        if (out.length >= limit || depth > 30) return;
+        const n = conv.applyContext(raw, ctx);
+        if (n.visible === false) return;
+        const id = ctx.idPrefix ? `${ctx.idPrefix};${keyOf(raw)}` : idOf(raw);
+        if (n.type === 'TEXT') {
+          const t = n.textData?.characters || '';
+          if (t.toLowerCase().includes(q) && t !== raw.textData?.characters) {
+            const path = doc.ancestors(top);
+            out.push({ id, type: 'TEXT', name: n.name, text: t.slice(0, 120), page: path[0]?.name, frame: path.find((p, i) => i > 0 && ['FRAME', 'SYMBOL'].includes(p.type))?.name, path: `${path.slice(1).map(p => p.name).join(' / ')} (instance text)` });
+          }
+          return;
+        }
+        let kids = doc.children(raw), cc = ctx;
+        if (n.type === 'INSTANCE') {
+          const sym = doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID));
+          if (!sym) return;
+          cc = conv.enterInstance(raw, conv.instanceNode(raw, n, sym), sym, ctx).childCtx;
+          kids = doc.children(sym);
+        }
+        for (const k of kids) walk(k, cc, top, depth + 1);
+      };
+      for (const t of tops) { if (out.length >= limit) break; walk(t, { levels: [], props: new Map() }, t, 0); }
     }
     return out;
   }

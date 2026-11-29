@@ -164,3 +164,28 @@ test('a style override covering the whole text applies to the node (Link underli
   const partial = { ...n, textData: { ...n.textData, characterStyleIDs: [1, 1, 0, 0, 0] } };
   assert.equal(conv.wholeTextStyle(partial), partial);
 });
+
+test('search finds text set through component properties (instance paths that resolve)', { skip }, async () => {
+  const f = await open();
+  const hits = f.search('View planned updates');
+  assert.ok(hits.length > 0);
+  assert.match(hits[0].id, /^I\d+:\d+(;\d+:\d+)+$/);
+  assert.equal(f.locate(hits[0].id).node.type, 'TEXT');
+});
+
+test('state differences leave out layers hidden in every instance (switched-off icons)', { skip }, async () => {
+  const f = await open();
+  const r = await f.getFrame('227:18235', { write: false });
+  const button = r.meta.states.filter(s => s.component === 'Button');
+  assert.ok(button.length);
+  for (const s of button) for (const p of Object.keys(s.changes)) assert.doesNotMatch(p, /Star|^X$/, `${p} is hidden in the dialog's buttons`);
+});
+
+test('Google Fonts links only for families that are on Google Fonts', async () => {
+  const { onGoogleFonts, fontWarning } = await import('../src/fonts.mjs');
+  assert.equal(onGoogleFonts('Inter'), true);
+  assert.equal(onGoogleFonts('Helvetica Neue'), false);
+  const w = fontWarning([{ family: 'Helvetica Neue', styles: ['Medium'], weights: [500], installed: false, missing: ['Medium'], files: [] }], { figPath: 'design.fig' });
+  assert.doesNotMatch(w, /fonts\.google\.com/);
+  assert.match(w, /not on Google Fonts/);
+});

@@ -271,7 +271,15 @@ export function variantStates(doc, converter, ConverterClass) {
   const push = (root, info, from, to, extra) => {
     const k = `${idOf(root)}>${idOf(to)}>${extra.trigger}>${(extra.pseudo || []).join()}`;
     if (seen.has(k)) return; seen.add(k);
-    const { changes, shows, hides } = diffSpecs(flat(root), flat(to));
+    let { changes, shows, hides } = diffSpecs(flat(root), flat(to));
+    // leave out layers that no instance in this frame shows (an icon switched off by a property)
+    const used = converter.instanceSpecs?.get(idOf(root));
+    if (used?.length) {
+      const visible = new Set(used.flatMap(s => Object.keys(flattenStyles(s))));
+      const keep = p => p === '(root)' || p === '' || visible.has(p);
+      changes = Object.fromEntries(Object.entries(changes).filter(([p]) => keep(p)));
+      hides = hides.filter(keep);
+    }
     states.push({
       component: info.name, componentId: info.setId || idOf(root),
       from: doc.variantProps(root) || { name: root.name }, via: from !== root ? (doc.variantProps(from) || { name: from.name }) : undefined,

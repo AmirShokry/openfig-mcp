@@ -226,6 +226,17 @@ export function fallbackFamily() {
   return (fallback = null);
 }
 
+// Families available on Google Fonts (src/google-fonts.json, from fonts.google.com/metadata/fonts):
+// only those get a Google Fonts link; commercial fonts (Helvetica Neue, …) are not there.
+let googleFamilies = null;
+export function onGoogleFonts(family) {
+  if (!googleFamilies) {
+    try { googleFamilies = new Set(JSON.parse(readFileSync(new URL('./google-fonts.json', import.meta.url), 'utf8')).map(norm)); }
+    catch { googleFamilies = new Set(); }
+  }
+  return googleFamilies.has(norm(family));
+}
+
 /** Generic CSS family to fall back to when a design font is missing (serif fonts fall back to serif…). */
 export function genericFamily(family) {
   const f = String(family || '').toLowerCase();
@@ -247,7 +258,7 @@ export function fontWarning(report, { figPath, roots = [] } = {}) {
   const where = fontDirs(figPath, roots).project[0] || 'a fonts/ folder next to the .fig file';
   return [
     `Missing fonts (continue with the work: the export falls back to system fonts, and layout is unaffected because text boxes use Figma's measured sizes). When you finish, tell the user these fonts are missing, so the text looks exactly like the design once they add them:`,
-    ...missing.map(r => `  - ${r.family}: ${r.missing.join(', ')} (falls back to ${genericFamily(r.family)}; get it from https://fonts.google.com/?query=${encodeURIComponent(r.family)}, the foundry, or the designer's licensed files)`),
+    ...missing.map(r => `  - ${r.family}: ${r.missing.join(', ')} (falls back to ${genericFamily(r.family)}; ${onGoogleFonts(r.family) ? `free on Google Fonts: https://fonts.google.com/specimen/${encodeURIComponent(r.family).replace(/%20/g, '+')}` : 'not on Google Fonts: get it from its foundry or the designer\'s licensed files'})`),
     `Where: put the .ttf/.otf/.woff2 files in ${where} (or install them on the machine); the next export includes them automatically.`,
   ].join('\n');
 }

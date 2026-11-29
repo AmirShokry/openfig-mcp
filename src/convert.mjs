@@ -215,7 +215,7 @@ export class Converter {
       const k = o.guidPath?.guids?.map(gid).join('/'); if (!k) continue;
       // Figma stores NaN sizes/transforms for layers it hasn't laid out: ignore those values
       let e = o;
-      if (o.size && !(Number.isFinite(o.size.x) && Number.isFinite(o.size.y))) { e = { ...e }; delete e.size; }
+      if (o.size && !(Number.isFinite(o.size.x) && Number.isFinite(o.size.y))) { e = { ...e, _noLayout: true }; delete e.size; } // Figma left it out of the layout
       if (o.transform && !Object.values(o.transform).every(Number.isFinite)) { e = e === o ? { ...e } : e; delete e.transform; }
       m.set(k, e);
     }
@@ -732,6 +732,9 @@ export class Converter {
     if (raw.phase === 'REMOVED') return null;
     let n0 = this.applyContext(raw, ctx);
     if (n0.visible === false) { this.stats.hidden++; return null; }
+    // Figma leaves out of the layout a layer it couldn't size (NaN in its derived data), and a boolean
+    // shape or group whose children are all hidden: draws nothing, takes no space
+    if (n0._noLayout || ((n0.type === 'BOOLEAN_OPERATION' || n0.type === 'GROUP') && this.doc.children(raw).length && this.doc.children(raw).every(k => this.applyContext(k, ctx).visible === false))) { this.stats.hidden++; return null; }
     const symForBox = n0.type === 'INSTANCE' ? this.doc.node(gid(n0.overriddenSymbolID || n0.symbolData?.symbolID)) : null;
     n0 = this.instanceNode(raw, n0, symForBox);
     if (n0.type === 'TEXT') n0 = this.wholeTextStyle(n0);
@@ -779,6 +782,8 @@ export class Converter {
         const key = idOf(sym);
         if (!this.components.has(key)) this.components.set(key, { name, setId: set ? idOf(set) : undefined, symbolId: key, variant: variant || undefined, uses: 0, description: (set || sym).symbolDescription || undefined });
         this.components.get(key).uses++;
+        // the instances as used in this frame (variant states leave out layers hidden in all of them)
+        ((this.instanceSpecs ||= new Map()).get(key) || this.instanceSpecs.set(key, []).get(key)).push(spec);
         kids = this.doc.children(sym);
         childCtx = cc;
         layoutParent = n;
