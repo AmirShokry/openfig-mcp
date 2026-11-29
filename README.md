@@ -11,19 +11,24 @@ Built on [OpenFig](https://github.com/OpenFig-org)'s `.fig` parser ([openfig-cor
 
 1. Save your Figma file into the project as `design.fig`
    (Figma: *Main menu → File → Save local copy…*, or *Download* on a Community file).
-2. Add `.vscode/mcp.json`:
+2. Add `.mcp.json` at the root of your workspace (the portable `mcpServers` format that VS Code's
+   Copilot agent reads):
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "openfig": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "openfig-mcp", "${workspaceFolder}/design.fig"]
+      "args": ["-y", "openfig-mcp", "design.fig"],
+      "tools": ["*"]
     }
   }
 }
 ```
+
+   A relative path like `design.fig` is resolved against the server's working directory and then the
+   workspace folders the client reports. An absolute path always works.
 
 3. Open Copilot Chat in **Agent** mode and describe what you want built. For example:
 
@@ -35,14 +40,18 @@ These are only examples: ask in your own words, for your own stack.
 
 The file given in `args` is the default for every tool. Frames can be referenced by **name** (`"Login"`),
 **id** (`"12:345"`) or a **Figma URL** with `node-id`. Working with several files? Pass a folder
-(`"${workspaceFolder}/designs"`) instead, and name the file in the prompt ("…from `designs/app.fig`").
+(`"designs"`) instead, and name the file in the prompt ("…from `designs/app.fig`").
 
 ### Other clients
 
 <details><summary>Claude Desktop / Claude Code / Cursor / Windsurf</summary>
 
 ```json
-{ "mcpServers": { "openfig": { "command": "npx", "args": ["-y", "openfig-mcp", "/absolute/path/to/design.fig"] } } }
+{
+  "mcpServers": {
+    "openfig": { "command": "npx", "args": ["-y", "openfig-mcp", "/absolute/path/to/your-project/design.fig"] }
+  }
+}
 ```
 Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 </details>
@@ -77,8 +86,22 @@ figma-export/<frame>-<id>/
   assets/        SVG icons & vectors, images (png/jpg/gif/webp), masked groups as PNG
 ```
 
-The inline response is budgeted (`maxChars`, default 40k): deep subtrees are collapsed with a pointer
-to drill in (`get_frame` on a section id), and the full files are always on disk.
+### Response size
+
+Each tool response is kept within a character budget, **40,000 by default**. `get_frame` and
+`get_component` fit inside it by collapsing deep subtrees (with a pointer to drill in: `get_frame` on a
+section id). Other tools are cut off with a note. The full files are always written to disk.
+
+Set the budget to match your model's context window:
+
+| Where | Example | Scope |
+|---|---|---|
+| server args | `"args": ["-y", "openfig-mcp", "design.fig", "--max-chars", "120000"]` | every response |
+| env | `"env": { "OPENFIG_MCP_MAX_CHARS": "120k" }` | every response |
+| tool argument | `get_frame` with `"maxChars": 200000` | that one call (overrides the above) |
+
+Use a lower value (for example `16000`) for small-context models, and a higher one (`120k`–`400k`)
+for large-context models that should get a whole screen in one response.
 
 ## What is extracted
 
@@ -172,8 +195,9 @@ fig.tokens().css;
 
 ## Configuration
 
-| Env var | |
+| Option | |
 |---|---|
+| `--max-chars <n>` / `OPENFIG_MCP_MAX_CHARS=<n>` | character budget for one tool response (default `40000`; `120k` style values work). See [Response size](#response-size) |
 | `OPENFIG_MCP_FONT_DIRS=dir1;dir2` | optional extra local font folders used for preview renders (`render_frame`, `preview.png`). Otherwise installed system fonts are used, with a common UI font as fallback |
 
 ## Fonts

@@ -1,5 +1,8 @@
 {
   "mcpServers": {
-    "openfig": { "command": "npx", "args": ["-y", "openfig-mcp", "/absolute/path/to/your-project/design.fig"] }
+    "openfig": {
+      "command": "npx",
+      "args": ["-y", "openfig-mcp", "/absolute/path/to/your-project/design.fig"]
+    }
   }
 }

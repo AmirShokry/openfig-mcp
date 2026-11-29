@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "openfig": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "openfig-mcp", "design.fig"],
+      "tools": ["*"]
+    }
+  }
+}

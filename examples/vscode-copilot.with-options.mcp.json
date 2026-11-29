@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "openfig": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "openfig-mcp", "design.fig", "--max-chars", "120000"],
+      "env": { "OPENFIG_MCP_FONT_DIRS": "/absolute/path/to/your-project/fonts" },
+      "tools": ["*"]
+    }
+  }
+}

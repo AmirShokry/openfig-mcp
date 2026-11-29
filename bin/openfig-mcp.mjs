@@ -18,7 +18,12 @@ CLI:
   openfig-mcp flows   <file.fig>
 
 <frame> = node id ("1:234"), Figma URL with node-id, or frame name.
-Env: OPENFIG_MCP_FONT_DIRS=dir1;dir2 (extra local font folders used for preview renders)`;
+Options:
+  --max-chars <n>   Character budget for one MCP tool response (default 40000; e.g. 120000 or 120k
+                    for large-context models). Tools also accept a per-call maxChars.
+
+Env: OPENFIG_MCP_MAX_CHARS=<n>       same as --max-chars
+     OPENFIG_MCP_FONT_DIRS=dir1;dir2  extra local font folders used for preview renders`;
 
 const argv = process.argv.slice(2);
 const CMDS = new Set(['frames', 'export', 'render', 'tokens', 'components', 'search', 'flows']);
@@ -32,7 +37,12 @@ if (!CMDS.has(argv[0])) {
   // ---------------- MCP server
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { createServer } = await import('../src/server.mjs');
-  const server = createServer({ paths: argv.filter(a => !a.startsWith('-')) });
+  const eq = argv.find(a => a.startsWith('--max-chars='));
+  if (eq) argv.splice(argv.indexOf(eq), 1);
+  const maxChars = eq ? eq.slice('--max-chars='.length) : flag('--max-chars');
+  let server;
+  try { server = createServer({ paths: argv.filter(a => !a.startsWith('-')), maxChars }); }
+  catch (e) { process.stderr.write(`[openfig-mcp] ${e.message}\n`); process.exit(1); }
   await server.connect(new StdioServerTransport());
   process.stderr.write(`[openfig-mcp] ready (${argv.length ? argv.join(', ') : 'workspace roots / cwd'})\n`);
 } else {
