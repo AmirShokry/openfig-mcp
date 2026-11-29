@@ -1,0 +1,205 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, mkdtempSync, rmSync, readFileSync } from 'fs';
+import { join, dirname, resolve } from 'path';
+import { tmpdir } from 'os';
+import { fileURLToPath } from 'url';
+import { FigFile, FigDoc, Converter, TokenRegistry, toHtml } from '../src/index.mjs';
+import { parseNodeRef, cssColor, fontWeight } from '../src/util.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const fx = n => join(here, 'fixtures', n);
+const samplesDir = resolve(here, '..', '..', 'samples');
+const SAMPLE = process.env.FIG_SAMPLE || (existsSync(samplesDir) ? readdirSync(samplesDir).filter(f => f.endsWith('.fig')).map(f => join(samplesDir, f))[0] : null);
+
+test('parseNodeRef handles ids, dashed ids and Figma URLs', () => {
+  assert.equal(parseNodeRef('1:234'), '1:234');
+  assert.equal(parseNodeRef('1-234'), '1:234');
+  assert.equal(parseNodeRef('https://www.figma.com/proto/abc/x?node-id=4-15930&p=f'), '4:15930');
+  assert.equal(parseNodeRef('https://www.figma.com/design/abc/x?node-id=13%3A37'), '13:37');
+  assert.equal(parseNodeRef('Login screen'), null);
+});
+
+test('color and weight helpers', () => {
+  assert.equal(cssColor({ r: 1, g: 0, b: 0, a: 1 }), '#ff0000');
+  assert.equal(cssColor({ r: 0, g: 0, b: 0, a: 1 }, 0.5), 'rgba(0, 0, 0, 0.5)');
+  assert.equal(fontWeight('Semi Bold'), 600);
+  assert.equal(fontWeight('ExtraBold Italic'), 800);
+  assert.equal(fontWeight('Black'), 900);
+});
+
+test('basic shapes fixture: frames, svg assets, html', async () => {
+  const f = await FigFile.open(fx('basic-shapes.fig'));
+  const frames = f.listFrames();
+  assert.equal(frames[0].name, 'basic_shapes');
+  const out = mkdtempSync(join(tmpdir(), 'ofm-'));
+  try {
+    const r = await f.getFrame('basic_shapes', { outDir: out });
+    assert.ok(r.meta.stats.svgs >= 4, 'vectors exported as svg');
+    for (const file of readdirSync(join(out, 'assets'))) assert.match(readFileSync(join(out, 'assets', file), 'utf8'), /<path|<rect|<ellipse|<line/, `${file} has geometry`);
+    assert.match(r.fullHtml, /<img src="assets\/.*\.svg"/);
+    assert.ok(existsSync(join(out, 'preview.png')));
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test('clip content maps to overflow hidden only when clipping is on', async () => {
+  const f = await FigFile.open(fx('clip-test.fig'));
+  const on = (await f.getFrame('clip_on', { write: false })).spec;
+  const off = (await f.getFrame('clip_off', { write: false })).spec;
+  assert.equal(on.style.overflow, 'hidden');
+  assert.equal(off.style.overflow, undefined);
+});
+
+/** Inject a Figma Variables collection (Light/Dark) into a loaded file — the shape follows the kiwi schema. */
+function withVariables(doc) {
+  const g = (l) => ({ sessionID: 900, localID: l });
+  const set = { guid: g(1), phase: 'CREATED', type: 'VARIABLE_SET', name: 'Theme', parentIndex: { guid: { sessionID: 0, localID: 2 }, position: 'a' },
+    variableSetModes: [{ id: g(10), name: 'Light', sortPosition: 'a' }, { id: g(11), name: 'Dark', sortPosition: 'b' }] };
+  const bg = { guid: g(2), phase: 'CREATED', type: 'VARIABLE', name: 'color/bg', variableSetID: { guid: g(1) }, variableResolvedType: 'COLOR', parentIndex: { guid: g(1), position: 'a' },
+    variableDataValues: { entries: [
+      { modeID: g(10), variableData: { value: { colorValue: { r: 1, g: 1, b: 1, a: 1 } }, dataType: 'COLOR', resolvedDataType: 'COLOR' } },
+      { modeID: g(11), variableData: { value: { colorValue: { r: 0, g: 0, b: 0, a: 1 } }, dataType: 'COLOR', resolvedDataType: 'COLOR' } }] } };
+  const surface = { guid: g(3), phase: 'CREATED', type: 'VARIABLE', name: 'color/surface', variableSetID: { guid: g(1) }, variableResolvedType: 'COLOR', parentIndex: { guid: g(1), position: 'b' },
+    variableDataValues: { entries: [
+      { modeID: g(10), variableData: { value: { alias: { guid: g(2) } }, dataType: 'ALIAS' } },
+      { modeID: g(11), variableData: { value: { colorValue: { r: 0.2, g: 0.2, b: 0.2, a: 1 } }, dataType: 'COLOR' } }] } };
+  const radius = { guid: g(4), phase: 'CREATED', type: 'VARIABLE', name: 'radius/md', variableSetID: { guid: g(1) }, variableResolvedType: 'FLOAT', parentIndex: { guid: g(1), position: 'c' },
+    variableDataValues: { entries: [{ modeID: g(10), variableData: { value: { floatValue: 8 }, dataType: 'FLOAT' } }, { modeID: g(11), variableData: { value: { floatValue: 8 }, dataType: 'FLOAT' } }] } };
+  for (const n of [set, bg, surface, radius]) { doc.deck.message.nodeChanges.push(n); doc.deck.nodeMap.set(`900:${n.guid.localID}`, n); }
+  return new FigDoc(doc.deck, doc.path);
+}
+
+test('Figma variables: modes become CSS custom properties, paints and radii reference them', async () => {
+  const f = await FigFile.open(fx('clip-test.fig'));
+  const doc = withVariables(f.doc);
+  const reg = new TokenRegistry(doc);
+  const css = reg.toCss();
+  assert.match(css, /--theme-color-bg: #ffffff;/);
+  assert.match(css, /--theme-color-surface: var\(--theme-color-bg\);/);
+  assert.match(css, /--theme-radius-md: 8px;/);
+  assert.match(css, /\[data-theme="dark"\] \{[\s\S]*--theme-color-bg: #000000;[\s\S]*--theme-color-surface: #333333;/);
+  // a node whose fill and corner radius are bound to variables
+  const conv = new Converter(doc);
+  const frame = doc.node('1:2');
+  const bound = { ...frame, cornerRadius: 8,
+    fillPaints: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1, a: 1 }, opacity: 1, visible: true, colorVar: { value: { alias: { guid: { sessionID: 900, localID: 3 } } }, dataType: 'ALIAS' } }],
+    variableConsumptionMap: { entries: [{ variableField: 'CORNER_RADIUS', variableData: { value: { alias: { guid: { sessionID: 900, localID: 4 } } }, dataType: 'ALIAS' } }] } };
+  const style = conv.styleCss(bound);
+  assert.equal(style.background, 'var(--theme-color-surface)');
+  assert.equal(style['border-radius'], 'var(--theme-radius-md)');
+  assert.ok(conv.tokens.usedVars.has('--theme-color-surface'));
+});
+
+test('linear gradient angle and stops follow the paint transform', () => {
+  const conv = new Converter({ styleRef: () => null, doc: null });
+  // identity transform = left→right gradient
+  const css = conv.paint({ type: 'GRADIENT_LINEAR', opacity: 1, stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 }, { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 }], transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 } }, 200, 100);
+  assert.equal(css, 'linear-gradient(90deg, #ff0000 0%, #0000ff 100%)');
+  // rotated 90° = top→bottom
+  const down = conv.paint({ type: 'GRADIENT_LINEAR', opacity: 1, stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 }, { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 }], transform: { m00: 0, m01: 1, m02: 0, m10: -1, m11: 0, m12: 1 } }, 100, 100);
+  assert.equal(down, 'linear-gradient(180deg, #ff0000 0%, #0000ff 100%)');
+});
+
+const balanced = s => { let d = 0; for (const ch of s) { if (ch === '(') d++; else if (ch === ')') d--; if (d < 0) return false; } return d === 0; };
+
+test('generated CSS is well-formed for every screen of the sample file', { skip: !SAMPLE && 'no sample .fig' }, async () => {
+  const f = await FigFile.open(SAMPLE);
+  const screens = f.listFrames().filter(x => x.kind === 'screen');
+  assert.ok(screens.length > 0);
+  for (const s of screens) {
+    const r = await f.getFrame(s.id, { write: false });
+    for (const line of r.fullCss.split('\n')) {
+      const body = line.replace(/\/\*.*?\*\//g, '');
+      assert.ok(balanced(body), `unbalanced parens in ${s.id}: ${line.slice(0, 160)}`);
+      assert.equal((body.match(/\{/g) || []).length, (body.match(/\}/g) || []).length, `unbalanced braces in ${s.id}: ${line.slice(0, 160)}`);
+      assert.ok(!/undefined|NaN/.test(body), `bad value in ${s.id}: ${line.slice(0, 160)}`);
+    }
+    assert.ok(!/style="[^"]*(undefined|NaN)/.test(r.fullHtml), `bad inline style in ${s.id}`);
+  }
+});
+
+test('instance overrides: hidden layers stay hidden and ids are Figma instance paths', { skip: !SAMPLE && 'no sample .fig' }, async () => {
+  const f = await FigFile.open(SAMPLE);
+  let checked = 0;
+  for (const screen of f.listFrames().filter(x => x.kind === 'screen')) {
+    const r = await f.getFrame(screen.id, { write: false });
+    if (!r.meta.stats.instances) continue;
+    const ids = []; const walk = s => { ids.push(s.id); (s.children || []).forEach(walk); }; walk(r.spec);
+    assert.equal(new Set(ids).size, ids.length, `node ids are unique in ${screen.id}`);
+    assert.ok(ids.some(i => /^I\d+:\d+;/.test(i)), 'instance children use I<instance>;<child> ids');
+    if (++checked >= 3) break;
+  }
+  assert.ok(checked > 0, 'found screens with instances');
+});
+
+// ---------------------------------------------------------------- interactions (synthetic, schema-shaped)
+import { describeInteractions, conventionStates } from '../src/interactions.mjs';
+
+function addNodes(doc, nodes) {
+  for (const n of nodes) {
+    doc.deck.message.nodeChanges.push(n);
+    const id = `${n.guid.sessionID}:${n.guid.localID}`;
+    doc.deck.nodeMap.set(id, n);
+    const pid = `${n.parentIndex.guid.sessionID}:${n.parentIndex.guid.localID}`;
+    if (!doc.deck.childrenMap.has(pid)) doc.deck.childrenMap.set(pid, []);
+    doc.deck.childrenMap.get(pid).push(n);
+  }
+  return new FigDoc(doc.deck, doc.path);
+}
+const G = l => ({ sessionID: 901, localID: l });
+const page = { sessionID: 0, localID: 1 };
+
+test('interactions: overlays, keys, URLs, scroll-to, back/close, conditionals, variables → show/hide', async () => {
+  const f = await FigFile.open(fx('clip-test.fig'));
+  let doc = withVariables(f.doc); // Theme collection: color/bg, color/surface, radius/md
+  const g = (l) => ({ sessionID: 900, localID: l });
+  // a boolean variable bound to a menu's visibility
+  doc = addNodes(doc, [
+    { guid: g(5), phase: 'CREATED', type: 'VARIABLE', name: 'menuOpen', variableSetID: { guid: g(1) }, variableResolvedType: 'BOOLEAN', parentIndex: { guid: g(1), position: 'd' },
+      variableDataValues: { entries: [{ modeID: g(10), variableData: { value: { boolValue: false }, dataType: 'BOOLEAN' } }] } },
+    { guid: G(1), phase: 'CREATED', type: 'FRAME', name: 'Modal', size: { x: 400, y: 300 }, parentIndex: { guid: page, position: 'x' },
+      overlayPositionType: 'CENTER', overlayBackgroundInteraction: 'CLOSE_ON_CLICK_OUTSIDE', overlayBackgroundAppearance: { backgroundType: 'SOLID_COLOR', backgroundColor: { r: 0, g: 0, b: 0, a: 0.5 } } },
+    { guid: G(2), phase: 'CREATED', type: 'FRAME', name: 'Dropdown menu', visible: false, size: { x: 200, y: 100 }, parentIndex: { guid: page, position: 'y' },
+      variableConsumptionMap: { entries: [{ variableField: 'VISIBLE', variableData: { value: { alias: { guid: g(5) } }, dataType: 'ALIAS' } }] } },
+    { guid: G(3), phase: 'CREATED', type: 'FRAME', name: 'Pricing', size: { x: 100, y: 100 }, parentIndex: { guid: page, position: 'z' } },
+  ]);
+  const alias = id => ({ value: { alias: { guid: id } }, dataType: 'ALIAS' });
+  const node = { name: 'Button', prototypeInteractions: [
+    { event: { interactionType: 'ON_CLICK' }, actions: [{ connectionType: 'INTERNAL_NODE', navigationType: 'OVERLAY', transitionNodeID: G(1), transitionType: 'DISSOLVE', transitionDuration: 0.3, easingType: 'OUT_CUBIC' }] },
+    { event: { interactionType: 'ON_KEY_DOWN', keyTrigger: { keyCodes: [27] } }, actions: [{ connectionType: 'CLOSE' }] },
+    { event: { interactionType: 'MOUSE_ENTER' }, actions: [{ connectionType: 'SET_VARIABLE', targetVariable: { id: { guid: g(5) } }, targetVariableData: { value: { boolValue: true }, dataType: 'BOOLEAN' } }] },
+    { event: { interactionType: 'ON_CLICK' }, actions: [{ connectionType: 'SET_VARIABLE', targetVariable: { id: { guid: g(5) } },
+      targetVariableData: { value: { expressionValue: { expressionFunction: 'NOT', expressionArguments: [alias(g(5))] } }, dataType: 'EXPRESSION' } }] },
+    { event: { interactionType: 'ON_CLICK' }, actions: [{ connectionType: 'CONDITIONAL', conditionalActions: [
+      { condition: alias(g(5)), actions: [{ connectionType: 'INTERNAL_NODE', navigationType: 'SCROLL_TO', transitionNodeID: G(3) }] },
+      { actions: [{ connectionType: 'URL', connectionURL: 'https://example.com', openUrlInNewTab: true }] }] }] },
+    { event: { interactionType: 'ON_CLICK' }, actions: [{ connectionType: 'BACK' }] },
+    { event: { interactionType: 'ON_CLICK' }, actions: [{ connectionType: 'SET_VARIABLE_MODE', targetVariableSetID: { guid: g(1) }, targetVariableModeID: g(11) }] },
+  ] };
+  const ix = describeInteractions(doc, node);
+  const t = ix.map(i => i.text);
+  assert.match(t[0], /^click → opens overlay\/modal "Modal" \(901:1\) — position center, closes on outside click, backdrop rgba\(0, 0, 0, 0.5\) \[dissolve 300ms/);
+  assert.equal(t[1], 'key Escape → closes the overlay');
+  assert.match(t[2], /^mouse enter → sets menuOpen = true → toggles visibility of "Dropdown menu" \(901:2, hidden by default\)/);
+  assert.match(t[3], /sets menuOpen = !menuOpen/);
+  assert.match(t[4], /^click → if menuOpen: scrolls to "Pricing" \(901:3\) else: opens https:\/\/example.com in a new tab$/);
+  assert.equal(t[5], 'click → goes back');
+  assert.equal(t[6], 'click → switches Theme to mode "Dark" (e.g. theme / language)');
+  assert.deepEqual(ix[1].keys, ['Escape']);
+  assert.equal(ix[0].overlay.closeOnOutsideClick, true);
+});
+
+test('pseudo-class states from variant naming: hover, focus, disabled, selected', async () => {
+  const f = await FigFile.open(fx('clip-test.fig'));
+  const set = { guid: G(20), phase: 'CREATED', type: 'FRAME', isStateGroup: true, name: 'Button', parentIndex: { guid: page, position: 'q' } };
+  const v = (l, name) => ({ guid: G(l), phase: 'CREATED', type: 'SYMBOL', name, size: { x: 100, y: 40 }, parentIndex: { guid: G(20), position: String(l) } });
+  const doc = addNodes(f.doc, [set, v(21, 'State=Default, Selected=False'), v(22, 'State=Hover, Selected=False'), v(23, 'State=Focused, Selected=False'),
+    v(24, 'State=Disabled, Selected=False'), v(25, 'State=Default, Selected=True'), v(26, 'State=Hover, Selected=True')]);
+  const states = conventionStates(doc, doc.node('901:21'));
+  const map = Object.fromEntries(states.map(s => [s.target.name, s.pseudo.join(' ')]));
+  assert.equal(map['State=Hover, Selected=False'], ':hover');
+  assert.equal(map['State=Focused, Selected=False'], ':focus-visible');
+  assert.equal(map['State=Disabled, Selected=False'], ':disabled [aria-disabled="true"]');
+  assert.equal(map['State=Default, Selected=True'], '[aria-selected="true"]');
+  assert.equal(map['State=Hover, Selected=True'], undefined, 'only variants differing in one property');
+});

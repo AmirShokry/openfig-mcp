@@ -1,0 +1,85 @@
+// Loading + indexing a .fig file with openfig-core's parser.
+import { Deck } from './deck.mjs';
+import { statSync, readFileSync } from 'fs';
+import { resolve } from 'path';
+import { gid, idOf, NULL_GUID } from './util.mjs';
+
+const cache = new Map(); // abs path -> { mtimeMs, doc }
+
+/** Load (cached by path + mtime) and index a .fig file. */
+export async function loadFig(path) {
+  const abs = resolve(path);
+  const st = statSync(abs);
+  const hit = cache.get(abs);
+  if (hit && hit.mtimeMs === st.mtimeMs) return hit.doc;
+  const buf = readFileSync(abs);
+  const deck = Deck.fromBytes(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  const doc = new FigDoc(deck, abs);
+  cache.set(abs, { mtimeMs: st.mtimeMs, doc });
+  return doc;
+}
+
+export class FigDoc {
+  constructor(deck, path) {
+    this.deck = deck;
+    this.path = path;
+    this.nodes = deck.message.nodeChanges.filter(n => n.phase !== 'REMOVED');
+    this.styles = this.nodes.filter(n => n.styleType);
+    this.styleByKey = new Map(this.styles.filter(n => n.key).map(n => [n.key, n]));
+    this.styleByGuid = new Map(this.styles.map(n => [idOf(n), n]));
+    this.variables = this.nodes.filter(n => n.type === 'VARIABLE');
+    this.variableSets = this.nodes.filter(n => n.type === 'VARIABLE_SET');
+    this.varByGuid = new Map(this.variables.map(n => [idOf(n), n]));
+    this.varByKey = new Map(this.variables.filter(n => n.key).map(n => [n.key, n]));
+    this.varSetByGuid = new Map(this.variableSets.map(n => [idOf(n), n]));
+    this.varSetByKey = new Map(this.variableSets.filter(n => n.key).map(n => [n.key, n]));
+  }
+  get name() { return this.deck.deckMeta?.file_name || this.path.split(/[\\/]/).pop().replace(/\.fig$/i, ''); }
+  get blobs() { return this.deck.message.blobs; }
+  readImage(hash) { return this.deck.readImage(hash); }
+  node(id) { const n = this.deck.getNode(id); return n && n.phase !== 'REMOVED' ? n : null; }
+  parent(n) { return n?.parentIndex ? this.node(gid(n.parentIndex.guid)) : null; }
+  children(n) {
+    return this.deck.getChildren(idOf(n))
+      .filter(c => c.phase !== 'REMOVED')
+      .sort((a, b) => (a.parentIndex.position < b.parentIndex.position ? -1 : a.parentIndex.position > b.parentIndex.position ? 1 : 0));
+  }
+  pages() { return this.deck.getPages(); }
+  pageOf(n) { let c = n; while (c && c.type !== 'CANVAS') c = this.parent(c); return c; }
+  /** Ancestor chain (excluding DOCUMENT), root first. */
+  ancestors(n) { const out = []; let c = n; while (c && c.type !== 'DOCUMENT') { out.unshift(c); c = this.parent(c); } return out; }
+  isInternal(n) { const p = this.pageOf(n); return !p || p.internalOnly || p.name === 'Internal Only Canvas'; }
+
+  styleRef(ref) {
+    if (!ref) return null;
+    if (ref.assetRef?.key) return this.styleByKey.get(ref.assetRef.key) || null;
+    if (ref.guid && ref.guid.sessionID !== NULL_GUID) return this.styleByGuid.get(gid(ref.guid)) || null;
+    return null;
+  }
+  /** Resolve a VariableID {guid|assetRef} to a VARIABLE node. */
+  variable(vid) {
+    if (!vid) return null;
+    if (vid.guid && vid.guid.sessionID !== NULL_GUID) { const v = this.varByGuid.get(gid(vid.guid)); if (v) return v; }
+    if (vid.assetRef?.key) return this.varByKey.get(vid.assetRef.key) || null;
+    return null;
+  }
+  variableSet(sid) {
+    if (!sid) return null;
+    if (sid.guid) { const s = this.varSetByGuid.get(gid(sid.guid)); if (s) return s; }
+    if (sid.assetRef?.key) return this.varSetByKey.get(sid.assetRef.key) || null;
+    return null;
+  }
+  /** If a component lives in a variant set, return the set. */
+  componentSet(sym) { const p = this.parent(sym); return p?.isStateGroup ? p : null; }
+  variantProps(sym) {
+    const set = this.componentSet(sym);
+    if (!set) return null;
+    const defs = new Map((set.componentPropDefs || []).map(p => [gid(p.id), p.name]));
+    const props = Object.fromEntries((sym.variantPropSpecs || []).map(v => [defs.get(gid(v.propDefId)) || '?', v.value]));
+    if (!Object.keys(props).length) { // fall back to parsing the "A=b, C=d" name
+      for (const part of String(sym.name).split(',')) { const [k, v] = part.split('='); if (v !== undefined) props[k.trim()] = v.trim(); }
+    }
+    return props;
+  }
+  componentName(sym) { const set = this.componentSet(sym); return set ? set.name : sym.name; }
+}

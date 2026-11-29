@@ -1,0 +1,110 @@
+// Spec tree -> HTML + deduplicated CSS classes.
+import { slug } from './util.mjs';
+import { AUTO_NAME } from './convert.mjs';
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const decl = o => Object.entries(o || {}).filter(([k, v]) => v !== undefined && v !== null && !k.startsWith('/*')).map(([k, v]) => `${k}: ${v}`);
+const inline = o => decl(o).join('; ');
+
+/**
+ * @returns {{ html: string, css: string, classCount: number }}
+ */
+export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote = true } = {}) {
+  const classes = new Map(); // css text -> class
+  const used = new Set();
+  const comments = new Map();
+  function classFor(spec) {
+    const body = decl(spec.style).join('; ');
+    if (!body) return null;
+    if (classes.has(body)) return classes.get(body);
+    const base = (spec.component && !AUTO_NAME.test(spec.component.name) ? spec.component.name : !AUTO_NAME.test(spec.name) && spec.type !== 'TEXT' ? spec.name : spec.type === 'TEXT' ? 'text' : spec.type.toLowerCase()).slice(0, 32);
+    let name = slug(base) || 'el', i = 2;
+    if (/^\d/.test(name)) name = 'n-' + name;
+    while (used.has(name)) name = `${slug(base) || 'el'}-${i++}`;
+    used.add(name); classes.set(body, name);
+    const notes = Object.entries(spec.style || {}).filter(([k]) => k.startsWith('/*')).map(([k, v]) => `${k.slice(3, -3).trim()}: ${v}`);
+    if (notes.length) comments.set(name, notes.join('; '));
+    return name;
+  }
+  function attrs(s, cls) {
+    const a = [];
+    const c = [cls, s.textStyle?.className].filter(Boolean).join(' ');
+    if (c) a.push(`class="${c}"`);
+    a.push(`data-id="${s.id}"`);
+    a.push(`data-name="${esc(s.name)}"`);
+    if (s.component) {
+      a.push(`data-component="${esc(s.component.name)}"`);
+      if (s.component.variant) a.push(`data-variant="${esc(Object.entries(s.component.variant).map(([k, v]) => `${k}=${v}`).join(', '))}"`);
+    }
+    if (s.interactions) {
+      // compact hints, e.g. data-on-click="NAVIGATE Dashboard (1:23)"; the full list is in spec.json / DESIGN.md
+      const byTrigger = new Map();
+      for (const i of s.interactions) {
+        if (i.action === 'SWAP_STATE' && (i.trigger === 'ON_HOVER' || i.trigger === 'ON_PRESS')) continue; // expressed as CSS
+        const k = `data-on-${(i.trigger === 'ON_KEY_DOWN' ? 'key' : i.trigger === 'AFTER_TIMEOUT' ? 'timeout' : i.trigger.replace(/^ON_/, '')).toLowerCase().replace(/_/g, '-')}`;
+        const v = `${i.action}${i.target ? ` ${i.target.name} (${i.target.id})` : i.url ? ` ${i.url}` : i.variable ? ` ${i.variable}=${i.value}` : ''}${i.keys ? ` [${i.keys.join('+')}]` : ''}`;
+        byTrigger.set(k, byTrigger.has(k) ? `${byTrigger.get(k)}; ${v}` : v);
+      }
+      for (const [k, v] of byTrigger) a.push(`${k}="${esc(v)}"`);
+    }
+    if (s.scroll) a.push(`data-scroll="${s.scroll}"`);
+    const st = inline(s.box);
+    if (st) a.push(`style="${esc(st)}"`);
+    return a.join(' ');
+  }
+  function render(s, depth, indent) {
+    const pad = '  '.repeat(indent);
+    const cls = classFor(s);
+    const at = attrs(s, cls);
+    if (s.asset) return `${pad}<img src="${s.asset}" alt="${esc(s.component?.name || s.name)}" ${at}>`;
+    if (s.image) return `${pad}<img src="${s.image.src}" alt="${esc(s.image.alt || s.name)}" ${at.replace(/style="/, `style="object-fit: ${s.image.fit}; `)}>`;
+    if (s.type === 'TEXT') {
+      const content = s.runs ? s.runs.map(r => r.css && Object.keys(r.css).length ? `<span style="${esc(inline(r.css))}">${esc(r.text)}</span>` : esc(r.text)).join('') : esc(s.text);
+      const tag = s.href ? 'a' : 'p';
+      const href = s.href ? ` href="${esc(s.href)}"` : '';
+      const inner = s.style?.display === 'flex' ? `<span>${content}</span>` : content;
+      return `${pad}<${tag}${href} ${at}>${inner}</${tag}>`;
+    }
+    const isButton = s.component && /button|btn|cta/i.test(s.component.name) && !(s.children || []).some(c => c.component && /button|btn/i.test(c.component.name));
+    const tag = isButton ? 'button' : 'div';
+    if (!s.children?.length) return `${pad}<${tag} ${at}></${tag}>`;
+    if (depth >= maxDepth) {
+      const count = countNodes(s) - 1;
+      return `${pad}<${tag} ${at}>${collapsedNote ? `<!-- ${count} nested nodes omitted: call get_frame with frame="${s.id}" -->` : ''}</${tag}>`;
+    }
+    return `${pad}<${tag} ${at}>\n${s.children.map(c => render(c, depth + 1, indent + 1)).join('\n')}\n${pad}</${tag}>`;
+  }
+  const html = render(spec, 0, 0);
+  const css = [];
+  css.push(`/* Reset so semantic tags don't add styles (zero specificity) */\n:where(button) { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: inherit; cursor: pointer; }\n:where(p) { margin: 0; }\n:where(*) { box-sizing: border-box; }`);
+  for (const [body, name] of classes) css.push(`.${name} { ${body}; }${comments.has(name) ? ` /* ${comments.get(name)} */` : ''}`);
+  const stateCss = statesToCss(states);
+  if (stateCss) css.push('\n/* ---- Interactive states (from Figma variant interactions) ---- */\n' + stateCss);
+  return { html, css: css.join('\n'), classCount: classes.size };
+}
+
+export function countNodes(s) { return 1 + (s.children || []).reduce((a, c) => a + countNodes(c), 0); }
+
+function attrSel(v) { return Object.entries(v || {}).map(([k, x]) => `${k}=${x}`).join(', '); }
+/** Escape a value for use inside a double-quoted CSS attribute selector. */
+const cssStr = v => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\a ');
+
+export function statesToCss(states) {
+  const out = [];
+  for (const s of states) {
+    if (!s.pseudo?.length) continue;
+    const base = `[data-component="${cssStr(s.component)}"][data-variant="${cssStr(attrSel(s.from))}"]`;
+    const label = `${s.component}: ${attrSel(s.from)} → ${attrSel(s.to)} (${s.source === 'variant-naming' ? 'from variant naming' : `Figma ${s.triggerText || s.trigger}`})`;
+    out.push(`/* ${label.replace(/\*\//g, '* /')} */`);
+    if (s.durationMs && s.transition && s.transition !== 'INSTANT_TRANSITION') out.push(`${base}, ${base} * { transition: all ${s.durationMs}ms ${s.easing || 'ease'}; } /* Figma: ${s.transition} */`);
+    const sels = suffix => s.pseudo.map(p => `${base}${p}${suffix}`).join(', ');
+    for (const [path, changes] of Object.entries(s.changes)) {
+      const decls = decl(changes).join('; ');
+      const suffix = path === '(root)' ? '' : ' ' + path.split(' > ').map(p => `[data-name="${cssStr(p.replace(/\[\d+\]$/, ''))}"]`).join(' ');
+      if (decls) out.push(`${sels(suffix)} { ${decls}; }`);
+    }
+    if (s.shows) out.push(`/*   shows: ${s.shows.join(', ').replace(/\*\//g, '* /')} (only exists in the target variant: render it conditionally) */`);
+    for (const h of s.hides || []) out.push(`${sels(' ' + h.split(' > ').map(p => `[data-name="${cssStr(p.replace(/\[\d+\]$/, ''))}"]`).join(' '))} { display: none; } /* hidden in target state */`);
+  }
+  return out.join('\n');
+}

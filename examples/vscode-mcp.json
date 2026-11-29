@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "openfig": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "openfig-mcp", "${workspaceFolder}/design.fig"]
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "name": "openfig-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that turns Figma .fig files into LLM-ready design specs: frames, HTML/CSS, tokens, components, hover states, animations, SVG icons, images and fonts. Works offline, no Figma API token.",
+  "type": "module",
+  "bin": {
+    "openfig-mcp": "bin/openfig-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node bin/openfig-mcp.mjs",
+    "test": "node --test test/unit.test.mjs test/mcp.test.mjs",
+    "fidelity": "node test/fidelity.mjs"
+  },
+  "keywords": [
+    "figma",
+    "fig",
+    "mcp",
+    "model-context-protocol",
+    "design-tokens",
+    "copilot",
+    "llm",
+    "design-to-code"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AmirShokry/openfig-mcp.git"
+  },
+  "homepage": "https://github.com/AmirShokry/openfig-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/AmirShokry/openfig-mcp/issues"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "@resvg/resvg-wasm": "^2.6.2",
+    "openfig-core": "^0.4.1",
+    "zod": "^3.25.0 || ^4.0.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.59.1",
+    "pngjs": "^7.0.0",
+    "ssim.js": "^3.5.0"
+  }
+}

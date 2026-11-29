@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+// openfig-mcp — MCP server (default) + a small CLI for humans/CI.
+import { resolve } from 'path';
+import { writeFileSync } from 'fs';
+
+const HELP = `openfig-mcp — Figma .fig files as LLM-ready design data (MCP server + CLI)
+
+MCP server (stdio):
+  openfig-mcp [file.fig | folder ...]     Serve the given .fig files / folders (default: workspace roots, then cwd)
+
+CLI:
+  openfig-mcp frames  <file.fig> [query]           List pages / frames
+  openfig-mcp export  <file.fig> <frame> [-o dir]  Export frame → index.html, styles.css, tokens.css, assets/, spec.json, preview.png
+  openfig-mcp render  <file.fig> <frame> [-o out.png] [--max 1600]
+  openfig-mcp tokens  <file.fig> [--json]          Design tokens as CSS variables (or JSON)
+  openfig-mcp components <file.fig> [query]
+  openfig-mcp search  <file.fig> <query>
+  openfig-mcp flows   <file.fig>
+
+<frame> = node id ("1:234"), Figma URL with node-id, or frame name.
+Env: OPENFIG_MCP_FONT_DIRS=dir1;dir2 (extra local font folders used for preview renders)`;
+
+const argv = process.argv.slice(2);
+const CMDS = new Set(['frames', 'export', 'render', 'tokens', 'components', 'search', 'flows']);
+const flag = (name, def) => { const i = argv.indexOf(name); if (i < 0) return def; const v = argv[i + 1]; argv.splice(i, 2); return v; };
+const bool = name => { const i = argv.indexOf(name); if (i < 0) return false; argv.splice(i, 1); return true; };
+
+if (argv[0] === '-h' || argv[0] === '--help') { console.log(HELP); process.exit(0); }
+if (argv[0] === '-v' || argv[0] === '--version') { const { createRequire } = await import('module'); console.log(createRequire(import.meta.url)('../package.json').version); process.exit(0); }
+
+if (!CMDS.has(argv[0])) {
+  // ---------------- MCP server
+  const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
+  const { createServer } = await import('../src/server.mjs');
+  const server = createServer({ paths: argv.filter(a => !a.startsWith('-')) });
+  await server.connect(new StdioServerTransport());
+  process.stderr.write(`[openfig-mcp] ready (${argv.length ? argv.join(', ') : 'workspace roots / cwd'})\n`);
+} else {
+  // ---------------- CLI
+  const { FigFile } = await import('../src/api.mjs');
+  const cmd = argv.shift();
+  const out = flag('-o') ?? flag('--out');
+  const max = +flag('--max', 1600);
+  const asJson = bool('--json');
+  const [file, arg] = argv;
+  if (!file) { console.error(HELP); process.exit(1); }
+  const f = await FigFile.open(file);
+  try {
+    if (cmd === 'frames') {
+      for (const fr of f.listFrames({ query: arg })) console.log(`${fr.id.padEnd(10)} ${fr.kind.padEnd(13)} ${fr.size.padEnd(10)} ${fr.page}${fr.group ? ' / ' + fr.group : ''} / ${fr.name}${fr.flowStart ? '  ▶ ' + fr.flowStart : ''}`);
+    } else if (cmd === 'export') {
+      const r = await f.getFrame(arg, { outDir: out });
+      console.log(r.summary);
+      console.log(`Exported to ${r.dir}`);
+    } else if (cmd === 'render') {
+      const { png, node } = await f.render(arg, { maxDim: max });
+      const p = resolve(out || `${node.id.replace(':', '-')}.png`);
+      writeFileSync(p, png); console.log(`Wrote ${p}`);
+    } else if (cmd === 'tokens') {
+      const t = f.tokens();
+      if (asJson) { const { css, ...rest } = t; console.log(JSON.stringify(rest, null, 1)); } else console.log(t.css);
+    } else if (cmd === 'components') {
+      for (const c of f.components({ query: arg })) console.log(`${c.id.padEnd(10)} ${c.name} — ${c.variants} variant(s), used ${c.uses}× ${Object.entries(c.properties).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('|') : v}`).join('; ')}`);
+    } else if (cmd === 'search') {
+      for (const h of f.search(arg)) console.log(`${h.id.padEnd(10)} ${h.type.padEnd(10)} ${h.name}${h.text ? ` "${h.text}"` : ''}  (${h.page}${h.path ? ' / ' + h.path : ''})`);
+    } else if (cmd === 'flows') {
+      console.log(JSON.stringify(f.flows(), null, 1));
+    }
+  } catch (e) { console.error(`Error: ${e.message}`); process.exit(1); }
+  process.exit(0);
+}
