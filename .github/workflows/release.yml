@@ -9,7 +9,7 @@ on:
 
 permissions:
   contents: write   # create the GitHub release
-  id-token: write   # npm provenance
+  id-token: write   # npm trusted publishing (OIDC) + provenance
 
 jobs:
   publish:
@@ -39,13 +39,22 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
 
+      # Trusted publishing needs npm >= 11.5.1 (Node 22 ships npm 10)
+      - run: npm install -g npm@latest
       - run: npm ci
       - run: npm test
 
+      # No token: npm exchanges this workflow's OIDC identity for a short-lived publish token.
+      # Requires a Trusted Publisher on npmjs.com (package Settings → Trusted publishing →
+      # GitHub Actions, repo AmirShokry/openfig-mcp, workflow release.yml). Provenance is automatic.
       - name: Publish to npm
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if npm view "openfig-mcp@$VERSION" version >/dev/null 2>&1; then
+            echo "openfig-mcp@$VERSION is already on npm, skipping publish"
+          else
+            npm publish --access public
+          fi
 
       - name: GitHub release
         run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes

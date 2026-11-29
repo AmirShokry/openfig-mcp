@@ -215,7 +215,9 @@ git push --follow-tags   # pushes main + the tag → CI tests, publishes to npm 
 ```
 
 The release job only publishes if the tag points at a commit on `main` and matches `package.json`'s version.
-It authenticates with the `NPM_TOKEN` repository secret (an npm *granular access token* with
-read/write access to `openfig-mcp`).
+It uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers): there is no npm token
+in the repo. npm accepts the publish because it comes from `release.yml` in this repository, as
+configured under the package's *Settings → Trusted publishing* on npmjs.com. Provenance is attached
+automatically.
 
 MIT. Figma is a trademark of Figma, Inc. This project is not affiliated with Figma.
