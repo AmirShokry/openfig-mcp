@@ -1,6 +1,6 @@
 {
   "name": "openfig-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server that turns Figma .fig files into LLM-ready design specs: frames, HTML/CSS, tokens, components, hover states, animations, SVG icons, images and fonts. Works offline, no Figma API token.",
   "type": "module",
   "bin": {
