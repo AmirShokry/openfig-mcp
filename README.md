@@ -25,11 +25,13 @@ Built on [OpenFig](https://github.com/OpenFig-org)'s `.fig` parser ([openfig-cor
 }
 ```
 
-3. Open Copilot Chat in **Agent** mode and ask:
+3. Open Copilot Chat in **Agent** mode and describe what you want built. For example:
 
 > Implement the "Login" screen from the design in React + Tailwind.
 
 > Use openfig to build `https://www.figma.com/design/…?node-id=12-345` as a Vue component.
+
+These are only examples: ask in your own words, for your own stack.
 
 The file given in `args` is the default for every tool. Frames can be referenced by **name** (`"Login"`),
 **id** (`"12:345"`) or a **Figma URL** with `node-id`. Working with several files? Pass a folder
@@ -202,22 +204,5 @@ npm install
 npm test                                   # unit + end-to-end MCP tests (FIG_SAMPLE=/path/to.fig for the big ones)
 npm run fidelity -- design.fig [frameId…]  # browser-based fidelity report (needs Edge/Chrome or CHROME_PATH)
 ```
-
-
-## Releasing
-
-CI (`.github/workflows/ci.yml`) runs the tests on Linux, Windows and macOS for every push and PR.
-Publishing is tag-driven (`.github/workflows/release.yml`):
-
-```bash
-npm version patch        # or minor / major: bumps package.json, commits, creates tag vX.Y.Z
-git push --follow-tags   # pushes main + the tag → CI tests, publishes to npm (with provenance), creates a GitHub release
-```
-
-The release job only publishes if the tag points at a commit on `main` and matches `package.json`'s version.
-It uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers): there is no npm token
-in the repo. npm accepts the publish because it comes from `release.yml` in this repository, as
-configured under the package's *Settings → Trusted publishing* on npmjs.com. Provenance is attached
-automatically.
 
 MIT. Figma is a trademark of Figma, Inc. This project is not affiliated with Figma.
