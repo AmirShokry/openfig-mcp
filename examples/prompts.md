@@ -7,7 +7,7 @@
 - "Show me the prototype flow: which screen links to which?"
 
 **Implement a screen**
-- "Implement `MacBook Pro 14" - 8` from design.fig as a React + Tailwind page. Use get_frame and render_frame, reuse the exported SVG icons and images."
+- "Implement `MacBook Pro 14" - 8` from design.fig as a React + Tailwind page. Use get_frame and reuse the exported SVG icons and images."
 - "Build https://www.figma.com/design/xyz/App?node-id=1-33529 as an Angular component with SCSS."
 - "Implement the iPhone onboarding flow (Section 6) in React Native, including the auto-advancing screens and their transitions."
 

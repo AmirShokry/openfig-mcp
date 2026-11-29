@@ -1,13 +1,17 @@
 // High-level, LLM-oriented API over a .fig file.
-import { mkdirSync, writeFileSync } from 'fs';
-import { dirname, join, resolve } from 'path';
+import { mkdirSync, writeFileSync, copyFileSync } from 'fs';
+import { basename, dirname, join, resolve } from 'path';
+import { tmpdir } from 'os';
 import { loadFig } from './doc.mjs';
-import { Converter, variantStates, animationLoops } from './convert.mjs';
+import { Converter, variantStates, animationLoops, keyOf } from './convert.mjs';
 import { toHtml, countNodes } from './html.mjs';
 import { TokenRegistry } from './tokens.mjs';
 import { nodeToSvg, svgToPng } from './render.mjs';
-import { fontReport, previewFonts, fontWarning } from './fonts.mjs';
+import { fontReport, previewFonts, fontWarning, locateFonts, fontFaceCss, fontDirs } from './fonts.mjs';
 import { gid, idOf, r2, slug, parseNodeRef, log } from './util.mjs';
+
+/** Root folder for exports when no outDir is given. */
+export const exportRoot = () => process.env.OPENFIG_MCP_EXPORT_DIR || join(tmpdir(), 'openfig-mcp');
 
 const DEVICE = /iphone|android|pixel|galaxy|macbook|desktop|ipad|tablet|mobile|laptop|surface|\bweb\b|screen|landing|homepage|page\b/i;
 const STD_WIDTHS = [320, 360, 375, 390, 393, 402, 414, 428, 430, 440, 744, 768, 800, 820, 834, 1024, 1080, 1194, 1280, 1366, 1440, 1512, 1536, 1600, 1728, 1920];
@@ -60,10 +64,43 @@ export class FigFile {
   }
 
   /** Resolve an id ("1:23"), Figma URL (node-id=1-23) or a (fuzzy) name to a node. */
+  /**
+   * Resolve a reference to { node, ctx }. Figma instance-path ids ("I1:2;3:4;5:6": an instance, then
+   * the override keys of nested layers) are walked through the instances, so the layer keeps every
+   * override and property value it has in the design.
+   */
+  locate(ref) {
+    if (ref && typeof ref === 'object') return { node: ref.node || ref, ctx: ref.ctx };
+    const m = String(ref).trim().match(/^I(\d+:\d+(?:;\d+:\d+)+)$/);
+    if (!m) return { node: this.findNode(ref), ctx: undefined };
+    const [first, ...keys] = m[1].split(';');
+    const doc = this.doc, conv = new Converter(doc);
+    let raw = doc.node(first);
+    if (!raw) throw new Error(`No node with id ${first} in ${doc.name}`);
+    let ctx = { levels: [], props: new Map() };
+    for (const key of keys) {
+      const n = conv.applyContext(raw, ctx);
+      const sym = n.type === 'INSTANCE' && doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID));
+      if (!sym) throw new Error(`${ref}: ${idOf(raw)} is not an instance`);
+      const childCtx = conv.enterInstance(raw, conv.instanceNode(raw, n, sym), sym, ctx).childCtx;
+      // the next key is a layer somewhere inside this instance's component (not inside nested instances)
+      let found = null;
+      const stack = [...doc.children(sym)];
+      while (stack.length && !found) {
+        const c = stack.shift();
+        if (keyOf(c) === key || idOf(c) === key) found = c;
+        else if (c.type !== 'INSTANCE') stack.push(...doc.children(c));
+      }
+      if (!found) throw new Error(`${ref}: no layer ${key} inside ${n.name}`);
+      raw = found; ctx = childCtx;
+    }
+    return { node: raw, ctx };
+  }
+
   findNode(ref) {
     const doc = this.doc;
-    const inst = String(ref).trim().match(/^I[\d:;]+;(\d+:\d+)$/); // Figma instance-path id "I1:2;3:4"
-    if (inst) { const n = doc.node(inst[1]); if (n) return n; }
+    const inst = String(ref).trim().match(/^I[\d:;]+;(\d+:\d+)$/); // instance path: resolved with overrides by locate()
+    if (inst) { try { return this.locate(ref).node; } catch { const n = doc.node(inst[1]); if (n) return n; } }
     const id = parseNodeRef(ref);
     if (id) { const n = doc.node(id); if (n) return n; throw new Error(`No node with id ${id} in ${doc.name}`); }
     const s = String(ref).trim().toLowerCase();
@@ -144,44 +181,84 @@ export class FigFile {
   // ------------------------------------------------------------ frame export
   /**
    * Convert a frame/component/any node into an LLM-ready bundle.
-   * Writes files when outDir is given (or write=true -> default dir next to the .fig).
+   * Writes files to outDir, or by default to <OS temp>/openfig-mcp/<file>/<frame>-<id>
+   * (OPENFIG_MCP_EXPORT_DIR overrides the root). Nothing is written into the workspace unless asked.
    */
-  async getFrame(ref, { outDir, write = true, maxChars = 40000, render = true, pinTextBoxes = false } = {}) {
+  async getFrame(ref, { outDir, write = true, maxChars = 40000, render = true, textSizing = 'exact', pinTextBoxes, roots = [] } = {}) {
     const doc = this.doc;
-    const node = typeof ref === 'object' ? ref : this.findNode(ref);
-    const conv = new Converter(doc, { pinTextBoxes });
+    const { node, ctx } = this.locate(ref);
+    const conv = new Converter(doc, { textSizing: pinTextBoxes === false ? 'fluid' : pinTextBoxes === true ? 'exact' : textSizing });
     const t0 = Date.now();
-    const spec = conv.build(node);
+    const spec = conv.build(node, null, ctx);
     if (!spec) throw new Error(`Node ${idOf(node)} is hidden`);
     const states = variantStates(doc, conv);
     const loops = animationLoops(states);
     const fonts = [...conv.fonts.values()];
-    const requiredFonts = fontReport(fonts);
+    // fonts: found in <fig folder>/fonts, <workspace>/fonts, OPENFIG_MCP_FONT_DIRS or installed
+    const fontOpts = { figPath: doc.path, roots };
+    const requiredFonts = fontReport(fonts, fontOpts);
+    const locatedFonts = locateFonts(fonts, fontOpts);
+    // default: a per-file folder in the OS temp dir, never inside the user's workspace
+    const dir = write ? resolve(outDir || join(exportRoot(), slug(basename(doc.path, '.fig')).slice(0, 40) || 'design', `${slug(node.name).slice(0, 40) || 'frame'}-${idOf(node).replace(':', '-')}`)) : null;
+    // Render SVG assets up front so identical ones (the same icon used many times) share one file.
+    const svgOut = new Map(); let svgFail = 0;
+    if (dir) {
+      const byContent = new Map(), alias = new Map();
+      for (const [key, a] of conv.assets.svgs) {
+        try {
+          const svg = await nodeToSvg(doc, a.node, { raw: a.raw, ctx: a.ctx, conv, bake: a.bake });
+          const norm = svg.replace(/\bf[0-9a-z]+_/g, '').replace(/ data-name="[^"]*"/g, ''); // ignore per-render ids / layer names
+          const same = byContent.get(norm);
+          if (same) { alias.set(`assets/${a.file}`, `assets/${same}`); conv.assets.svgs.delete(key); }
+          else { byContent.set(norm, a.file); svgOut.set(a.file, svg); }
+        } catch (e) { svgFail++; log(`svg export failed for ${a.node.name}: ${e.message}`); }
+      }
+      if (alias.size) {
+        const remap = sp => { if (sp.asset && alias.has(sp.asset)) sp.asset = alias.get(sp.asset); for (const c of sp.children || []) remap(c); };
+        remap(spec);
+        for (const st of states) for (const ch of Object.values(st.changes || {})) for (const k of ['/* asset */', '/* asset before */']) if (alias.has(ch[k])) ch[k] = alias.get(ch[k]);
+      }
+    }
+    // an icon "change" between two files with identical content is no change
+    for (const st of states) {
+      for (const [path, ch] of Object.entries(st.changes || {})) {
+        const sameIcon = ch['/* asset */'] && ch['/* asset */'] === ch['/* asset before */'];
+        if (sameIcon) { delete ch['/* asset */']; delete ch.color; }
+        delete ch['/* asset before */'];
+        if (!Object.keys(ch).length) delete st.changes[path];
+      }
+    }
     const full = toHtml(spec, { states });
     const tokensCss = conv.tokens.toCss({ onlyUsed: true });
-    const dir = write ? resolve(outDir || join(dirname(doc.path), 'figma-export', `${slug(node.name) || 'frame'}-${idOf(node).replace(':', '-')}`)) : null;
     const files = {};
-    const assetSummary = { images: conv.assets.images.size, svgs: conv.assets.svgs.size, rasters: conv.assets.rasters.size };
+    const assetSummary = { images: conv.assets.images.size, svgs: dir ? svgOut.size : conv.assets.svgs.size, rasters: conv.assets.rasters.size };
     if (dir) {
       mkdirSync(join(dir, 'assets'), { recursive: true });
       for (const img of conv.assets.images.values()) if (!img.missing) writeFileSync(join(dir, 'assets', img.file), doc.readImage(img.hash));
-      let svgFail = 0;
-      for (const { file, node: n, raw, ctx } of conv.assets.svgs.values()) {
-        try { writeFileSync(join(dir, 'assets', file), await nodeToSvg(doc, n, { raw, ctx, conv })); } catch (e) { svgFail++; log(`svg export failed for ${n.name}: ${e.message}`); }
-      }
+      for (const [file, svg] of svgOut) writeFileSync(join(dir, 'assets', file), svg);
       for (const { file, node: n, raw, ctx } of conv.assets.rasters.values()) {
         try { writeFileSync(join(dir, 'assets', file), await svgToPng(await nodeToSvg(doc, n, { raw, ctx, conv }), { scale: 2, maxDim: 4096 })); } catch (e) { log(`raster export failed for ${n.name}: ${e.message}`); }
       }
       assetSummary.svgFailures = svgFail;
-      const page = `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${node.name}</title>\n${requiredFonts.length ? `<!-- Fonts required (not bundled): ${requiredFonts.map(r => `${r.family} ${r.weights.join('/')}`).join(', ')} -->\n` : ''}<link rel="stylesheet" href="tokens.css">\n<link rel="stylesheet" href="styles.css">\n</head>\n<body style="margin:0">\n${full.html}\n</body>\n</html>\n`;
+      const page = `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${node.name}</title>\n<link rel="stylesheet" href="fonts.css">\n<link rel="stylesheet" href="tokens.css">\n<link rel="stylesheet" href="styles.css">\n</head>\n<body style="margin:0">\n${full.html}\n</body>\n</html>\n`;
       writeFileSync(join(dir, 'index.html'), page);
+      // the design's fonts: copied next to the HTML and declared with @font-face
+      const faces = fontFaceCss(locatedFonts);
+      if (faces.copies.size) {
+        mkdirSync(join(dir, 'assets', 'fonts'), { recursive: true });
+        for (const [src, name] of faces.copies) { try { copyFileSync(src, join(dir, 'assets', 'fonts', name)); } catch (e) { log(`font copy failed: ${src}: ${e.message}`); } }
+      }
+      const missingFonts = requiredFonts.filter(r => !r.installed);
+      const fontsNote = missingFonts.length ? `MISSING, using a system fallback until added: ${missingFonts.map(r => `${r.family} ${r.missing.join('/')}`).join(', ')}` : 'All found.';
+      writeFileSync(join(dir, 'fonts.css'), `/* Fonts used by this design. ${fontsNote} */\n${faces.css}`);
+      files.fonts = join(dir, 'fonts.css');
       writeFileSync(join(dir, 'styles.css'), full.css + '\n');
       writeFileSync(join(dir, 'tokens.css'), tokensCss);
       files.html = join(dir, 'index.html'); files.css = join(dir, 'styles.css'); files.tokens = join(dir, 'tokens.css'); files.assets = join(dir, 'assets');
       if (render) {
         try {
-          const { buffers } = previewFonts(fonts);
-          writeFileSync(join(dir, 'preview.png'), await svgToPng(await nodeToSvg(doc, node), { scale: 1, maxDim: 4096, fonts: buffers }));
+          const { buffers } = previewFonts(fonts, fontOpts);
+          writeFileSync(join(dir, 'preview.png'), await svgToPng(await nodeToSvg(doc, node, { ctx }), { scale: 1, maxDim: 4096, fonts: buffers }));
           files.preview = join(dir, 'preview.png');
         } catch (e) { log(`preview render failed: ${e.message}`); }
       }
@@ -189,7 +266,7 @@ export class FigFile {
     const meta = {
       file: doc.name, frame: { id: idOf(node), name: node.name, type: node.type, size: { width: r2(node.size?.x), height: r2(node.size?.y) }, page: doc.pageOf(node)?.name },
       stats: { ...conv.stats, cssClasses: full.classCount, ...assetSummary, ms: Date.now() - t0 },
-      fonts: requiredFonts, fontWarning: fontWarning(requiredFonts), components: [...conv.components.values()], states, animations: loops,
+      fonts: requiredFonts, fontWarning: fontWarning(requiredFonts, fontOpts), components: [...conv.components.values()], states, animations: loops,
       interactions: conv.interactions.filter(i => !i.list.every(x => x.action === 'SWAP_STATE')).map(i => ({ node: i.node.name, id: i.node.id, interactions: i.list })),
       scrolling: scrollInfo(spec),
     };
@@ -208,17 +285,43 @@ export class FigFile {
   }
 
   /** PNG preview of a node. */
-  async render(ref, { scale = 1, maxDim = 2000 } = {}) {
-    const node = typeof ref === 'object' ? ref : this.findNode(ref);
-    const conv = new Converter(this.doc); conv.build(node);
-    const report = fontReport([...conv.fonts.values()]);
-    const { buffers, fallback } = previewFonts([...conv.fonts.values()]);
-    const png = await svgToPng(await nodeToSvg(this.doc, node), { scale, maxDim, fonts: buffers });
-    return { png, node: { id: idOf(node), name: node.name, size: node.size }, fonts: report, fallbackFont: fallback, fontWarning: fontWarning(report) };
+  async render(ref, { scale = 1, maxDim = 2000, roots = [] } = {}) {
+    const { node, ctx } = this.locate(ref);
+    const conv = new Converter(this.doc); conv.build(node, null, ctx);
+    const fontOpts = { figPath: this.doc.path, roots };
+    const report = fontReport([...conv.fonts.values()], fontOpts);
+    const { buffers, fallback } = previewFonts([...conv.fonts.values()], fontOpts);
+    const png = await svgToPng(await nodeToSvg(this.doc, node, { ctx }), { scale, maxDim, fonts: buffers });
+    return { png, node: { id: idOf(node), name: node.name, size: node.size }, fonts: report, fallbackFont: fallback, fontWarning: fontWarning(report, fontOpts) };
+  }
+
+  /**
+   * Fonts a frame (or the whole file) needs, and which font file was found for each.
+   * @returns {{ fonts: object[], located: object[], dirs: object, warning: string|null }}
+   */
+  checkFonts(ref, { roots = [] } = {}) {
+    let fonts;
+    if (ref) {
+      const { node, ctx } = this.locate(ref);
+      const conv = new Converter(this.doc); conv.build(node, null, ctx);
+      fonts = [...conv.fonts.values()];
+    } else {
+      const seen = new Map();
+      const add = f => { if (f?.family) seen.set(`${f.family}|${f.style}`, { family: f.family, style: f.style, postscript: f.postscript || undefined }); };
+      for (const n of this.doc.nodes) {
+        if (n.type !== 'TEXT' || this.doc.isInternal(n)) continue;
+        add(n.fontName);
+        for (const o of n.textData?.styleOverrideTable || []) add(o.fontName);
+      }
+      fonts = [...seen.values()];
+    }
+    const opts = { figPath: this.doc.path, roots };
+    const report = fontReport(fonts, opts);
+    return { fonts: report, located: locateFonts(fonts, opts), dirs: fontDirs(this.doc.path, roots), warning: fontWarning(report, opts) };
   }
 
   /** Export a single node (icon/vector/illustration) as SVG text. */
-  async svg(ref) { const node = typeof ref === 'object' ? ref : this.findNode(ref); return nodeToSvg(this.doc, node); }
+  async svg(ref) { const { node, ctx } = this.locate(ref); return nodeToSvg(this.doc, node, { ctx }); }
 }
 
 function scrollInfo(spec) {
@@ -243,12 +346,16 @@ export function summarize(meta, files, dir) {
   if (dir) {
     L.push(`\n## Files (written to disk)`);
     L.push(`- ${dir}`);
-    L.push(`  - index.html — absolutely/flex positioned HTML reproduction (open in a browser)\n  - styles.css — one class per unique style + :hover/:active state rules\n  - tokens.css — CSS variables for the design tokens used\n  - assets/ — ${meta.stats.images} image file(s), ${meta.stats.svgs} SVG icon(s)\n  - preview.png — rendering of the frame for visual reference\n  - spec.json — full machine-readable tree (box, style, text runs, constraints, interactions)`);
+    L.push(`  - index.html — absolutely/flex positioned HTML reproduction (open in a browser)\n  - styles.css — one class per unique style + :hover/:active state rules\n  - fonts.css — @font-face rules for the design's fonts (files in assets/fonts)\n  - tokens.css — CSS variables for the design tokens used\n  - assets/ — ${meta.stats.images} image file(s), ${meta.stats.svgs} SVG icon(s)\n  - preview.png — rendering of the frame for visual reference\n  - spec.json — full machine-readable tree (box, style, text runs, constraints, interactions)`);
   }
   if (meta.fonts.length) {
-    L.push(`\n## Fonts — REQUIRED, not bundled`);
-    L.push(`> ⚠ This design needs the fonts below. They are not included: add them to the project (self-host with @font-face, or a font service) or agree on substitutes.`);
-    for (const ft of meta.fonts) L.push(`- **${ft.family}** — weights ${ft.weights.join(', ')}${ft.styles.length ? ` (${ft.styles.join(', ')})` : ''}${ft.installed ? '' : ' — not installed on this machine'}`);
+    const missing = meta.fonts.filter(f => !f.installed);
+    L.push(missing.length ? `\n## Fonts — ⚠ ${missing.length} missing (system fallback used; tell the user when you finish)` : `\n## Fonts (all found, included in the export via fonts.css)`);
+    for (const ft of meta.fonts) {
+      const found = (ft.files || []).map(f => f.split(/[\\/]/).pop()).join(', ');
+      L.push(`- **${ft.family}** — ${ft.styles.join(', ')} (weights ${ft.weights.join(', ')})${ft.installed ? ` — found: ${found}` : ` — **missing: ${ft.missing.join(', ')}**${found ? ` (found: ${found})` : ''}`}`);
+    }
+    if (missing.length && meta.fontWarning) L.push('', meta.fontWarning);
   }
   if (meta.components.length) {
     L.push(`\n## Components used`);

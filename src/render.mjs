@@ -1,10 +1,9 @@
-// Rendering nodes to SVG / PNG: openfig's SVG builder (vendored, see src/vendor) + resvg-wasm.
+// Rendering nodes to SVG (src/svg.mjs) and SVG to PNG (resvg-wasm).
 import { createRequire } from 'module';
 import { dirname, join } from 'path';
 import { readFileSync } from 'fs';
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
-import { idOf } from './util.mjs';
-import { frameToSvg } from './vendor/svg-builder.mjs';
+import { SvgRenderer } from './svg.mjs';
 import { previewFonts, fallbackFamily } from './fonts.mjs';
 
 const require = createRequire(import.meta.url);
@@ -26,34 +25,19 @@ async function base() {
 }
 
 /**
- * Render any node (frame, instance, vector, …) to a standalone SVG string.
- * Instances are materialized first (overrides, component props, hidden layers resolved).
+ * Render any node (frame, instance, vector, text, …) to a standalone SVG string.
+ * Drawn from Figma's stored geometry: glyph outlines for text (no fonts needed), precomputed
+ * shape/stroke outlines, the override-resolved instance tree, clipping and masks.
  * @param {object} [opts.raw]  the raw node when `node` is an override-applied copy
  * @param {object} [opts.ctx]  override context of the node (when it lives inside an instance)
  */
-// openfig draws a dashed magenta debug box for nodes it can't paint (e.g. a STAR without fills);
-// those boxes are not part of the design (and can crash resvg), so strip them.
-const PLACEHOLDER = /<g transform="[^"]*"><rect [^>]*stroke="#ff00ff"[^>]*\/><!-- [A-Z_?]* --><\/g>/g;
-export async function nodeToSvg(doc, node, opts = {}) { return (await nodeToSvgRaw(doc, node, opts)).replace(PLACEHOLDER, ''); }
+export async function nodeToSvg(doc, node, opts = {}) { return (await renderSvg(doc, node, opts)).svg; }
 
-async function nodeToSvgRaw(doc, node, { raw, ctx, conv } = {}) {
+/** Like nodeToSvg, plus render statistics ({ glyphs, textFallback, images, missingImages, … }). */
+export async function renderSvg(doc, node, { raw, ctx, conv, background, bake } = {}) {
   const { Converter } = await import('./convert.mjs');
   const c = conv || new Converter(doc);
-  const { root, cleanup } = c.materialize(raw || node, ctx);
-  try {
-    const hasKids = doc.deck.getChildren(idOf(root)).length > 0;
-    if (['FRAME', 'SYMBOL', 'SECTION'].includes(root.type) && hasKids) {
-      return frameToSvg(doc.deck, { ...root, transform: undefined });
-    }
-    // frameToSvg renders a node's *children*, so wrap leaf nodes in a synthetic frame.
-    const wid = { sessionID: 999999991, localID: ++Converter.seq };
-    const key = `${wid.sessionID}:${wid.localID}`;
-    const wrapper = { guid: wid, type: 'FRAME', name: '__wrapper', size: root.size, fillPaints: [], frameMaskDisabled: true };
-    doc.deck.childrenMap.set(key, [{ ...root, transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 }, parentIndex: { guid: wid, position: '!' } }]);
-    try {
-      return frameToSvg(doc.deck, wrapper).replace(/<rect x="0" y="0" width="[\d.]+" height="[\d.]+" fill="white"\/>/, '');
-    } finally { doc.deck.childrenMap.delete(key); }
-  } finally { cleanup(); }
+  return new SvgRenderer(doc, c).render(raw || node, ctx, { background, bake });
 }
 
 /** SVG string -> PNG bytes. */

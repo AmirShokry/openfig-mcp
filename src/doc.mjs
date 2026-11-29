@@ -33,6 +33,28 @@ export class FigDoc {
     this.varByKey = new Map(this.variables.filter(n => n.key).map(n => [n.key, n]));
     this.varSetByGuid = new Map(this.variableSets.map(n => [idOf(n), n]));
     this.varSetByKey = new Map(this.variableSets.filter(n => n.key).map(n => [n.key, n]));
+    this.symbolByKey = new Map(this.nodes.filter(n => n.type === 'SYMBOL' && n.componentKey).map(n => [n.componentKey, n]));
+  }
+
+  /**
+   * A component property value (assignment or definition default) normalised to
+   * { boolValue?, textValue?, guidValue? }. Figma stores it in `value` / `initialValue`, but often
+   * only in `varValue.value` ({ boolValue | textDataValue | symbolIdValue | alias }).
+   */
+  propValue(x, modes) {
+    if (!x) return null;
+    const v = x.value || x.initialValue || {};
+    const vv = x.varValue?.value || {};
+    const out = {};
+    const alias = vv.alias && this.resolveVariable(vv.alias, modes);
+    const b = v.boolValue ?? vv.boolValue ?? alias?.boolValue;
+    if (b !== undefined) out.boolValue = b;
+    const t = v.textValue || vv.textDataValue || (typeof alias?.textValue === 'string' ? { characters: alias.textValue } : null) || x.legacyDerivedTextData;
+    if (t) out.textValue = t;
+    let g = v.guidValue || vv.symbolIdValue?.guid;
+    if (!g && vv.symbolIdValue?.assetRef?.key) { const s = this.symbolByKey.get(vv.symbolIdValue.assetRef.key); if (s) g = s.guid; }
+    if (g && g.sessionID !== NULL_GUID) out.guidValue = g;
+    return Object.keys(out).length ? out : null;
   }
   get name() { return this.deck.deckMeta?.file_name || this.path.split(/[\\/]/).pop().replace(/\.fig$/i, ''); }
   get blobs() { return this.deck.message.blobs; }
@@ -69,6 +91,36 @@ export class FigDoc {
     if (sid.assetRef?.key) return this.varSetByKey.get(sid.assetRef.key) || null;
     return null;
   }
+  /**
+   * Variable modes in effect below node `n`: the inherited map (set id -> mode id) plus the node's
+   * own explicit modes (a frame set to "Dark", a component pinned to "Mobile", …).
+   */
+  modesFrom(n, inherited) {
+    const entries = n?.variableModeBySetMap?.entries;
+    if (!entries?.length) return inherited;
+    const m = new Map(inherited || []);
+    for (const e of entries) { const set = this.variableSet(e.variableSetID); if (set && e.variableModeID) m.set(idOf(set), gid(e.variableModeID)); }
+    return m;
+  }
+  /** Default (first) mode of a variable collection. */
+  defaultMode(set) {
+    const modes = (set?.variableSetModes || []).slice().sort((a, b) => (a.sortPosition < b.sortPosition ? -1 : a.sortPosition > b.sortPosition ? 1 : 0));
+    return modes[0] ? gid(modes[0].id) : null;
+  }
+  /** Resolve a variable (following aliases) to its raw value in the given modes, e.g. { colorValue }. */
+  resolveVariable(vid, modes, depth = 0) {
+    const v = this.variable(vid);
+    if (!v || depth > 16) return null;
+    const set = this.variableSet(v.variableSetID);
+    const entries = v.variableDataValues?.entries || [];
+    const want = set && modes?.get(idOf(set));
+    const def = set && this.defaultMode(set);
+    const e = (want && entries.find(x => gid(x.modeID) === want)) || (def && entries.find(x => gid(x.modeID) === def)) || entries[0];
+    const val = e?.variableData?.value;
+    if (!val) return null;
+    return val.alias ? this.resolveVariable(val.alias, modes, depth + 1) : val;
+  }
+
   /** If a component lives in a variant set, return the set. */
   componentSet(sym) { const p = this.parent(sym); return p?.isStateGroup ? p : null; }
   variantProps(sym) {

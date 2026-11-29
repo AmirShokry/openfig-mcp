@@ -65,15 +65,37 @@ function nodeRef(doc, guid) {
   const t = doc.node(gid(guid));
   return t ? { id: idOf(t), name: t.name, type: t.type } : undefined;
 }
+const SPRINGS = { GENTLE_SPRING: [1, 100, 15], QUICK_SPRING: [1, 300, 20], BOUNCY_SPRING: [1, 600, 15], SLOW_SPRING: [1, 80, 20] };
+
+/** A damped spring (mass, stiffness, damping) sampled into a CSS linear() easing. */
+export function springEasing(mass, stiffness, damping, durationMs) {
+  const w0 = Math.sqrt(stiffness / mass), zeta = damping / (2 * Math.sqrt(stiffness * mass));
+  const T = (durationMs || 1000) / 1000, N = 24, pts = [];
+  for (let i = 0; i <= N; i++) {
+    const t = (i / N) * T;
+    let x;
+    if (zeta < 1) { const wd = w0 * Math.sqrt(1 - zeta * zeta); x = 1 - Math.exp(-zeta * w0 * t) * (Math.cos(wd * t) + (zeta * w0 / wd) * Math.sin(wd * t)); }
+    else x = 1 - Math.exp(-w0 * t) * (1 + w0 * t);
+    pts.push(r2(i === N ? 1 : x));
+  }
+  return `linear(${pts.join(', ')})`;
+}
+
 function easing(a) {
-  if (a.easingFunction?.length === 4) return `cubic-bezier(${a.easingFunction.map(r2).join(', ')})`;
-  if (!a.easingType) return undefined;
+  const t = a.easingType;
+  if (SPRINGS[t] || t === 'CUSTOM_SPRING') {
+    const [m, k, d] = t === 'CUSTOM_SPRING' && a.easingFunction?.length >= 3 ? a.easingFunction : SPRINGS[t];
+    return springEasing(m, k, d, a.transitionDuration ? a.transitionDuration * 1000 : undefined);
+  }
+  if ((t === 'CUSTOM_CUBIC' || !t) && a.easingFunction?.length === 4 && a.easingFunction.every(v => Math.abs(v) <= 3)) return `cubic-bezier(${a.easingFunction.map(r2).join(', ')})`;
+  if (!t) return undefined;
   return { LINEAR: 'linear', IN_CUBIC: 'cubic-bezier(0.32, 0, 0.67, 0)', OUT_CUBIC: 'cubic-bezier(0.33, 1, 0.68, 1)', INOUT_CUBIC: 'cubic-bezier(0.65, 0, 0.35, 1)', IN_BACK_CUBIC: 'cubic-bezier(0.36, 0, 0.66, -0.56)', OUT_BACK_CUBIC: 'cubic-bezier(0.34, 1.56, 0.64, 1)', INOUT_BACK_CUBIC: 'cubic-bezier(0.68, -0.6, 0.32, 1.6)' }[a.easingType] || a.easingType.toLowerCase().replace(/_/g, '-');
 }
 
 export function describeAction(doc, a) {
   const target = nodeRef(doc, a.transitionNodeID);
-  const base = { transition: a.transitionType || undefined, durationMs: a.transitionDuration ? Math.round(a.transitionDuration * 1000) : undefined, easing: easing(a) };
+  const instant = !a.transitionType || a.transitionType === 'INSTANT_TRANSITION';
+  const base = instant ? { transition: a.transitionType || undefined } : { transition: a.transitionType, durationMs: a.transitionDuration ? Math.round(a.transitionDuration * 1000) : undefined, easing: easing(a) };
   const anim = base.transition && base.transition !== 'INSTANT_TRANSITION' ? ` [${TRANSITION_TEXT(base.transition)}${base.durationMs ? ' ' + base.durationMs + 'ms' : ''}${base.easing ? ' ' + base.easing : ''}]` : '';
   const ct = a.connectionType, nt = a.navigationType;
   if (ct === 'URL') return { action: 'OPEN_URL', url: a.connectionURL, newTab: !!a.openUrlInNewTab, text: `opens ${a.connectionURL}${a.openUrlInNewTab ? ' in a new tab' : ''}` };
@@ -115,8 +137,12 @@ export function describeAction(doc, a) {
       text: `${what} "${target?.name}" (${target?.id})${overlay ? ` — position ${overlay.position.toLowerCase().replace(/_/g, ' ')}${overlay.closeOnOutsideClick ? ', closes on outside click' : ''}${overlay.backdrop ? `, backdrop ${overlay.backdrop}` : ''}` : ''}${anim}` };
   }
   if (nt === 'SCROLL_TO') return { action: 'SCROLL_TO', target, offset: a.extraScrollOffset ? { x: r2(a.extraScrollOffset.x), y: r2(a.extraScrollOffset.y) } : undefined, ...base, text: `scrolls to "${target?.name}" (${target?.id})${anim}` };
-  if (nt === 'SWAP_STATE') return { action: 'SWAP_STATE', target, ...base, text: `changes to variant "${target?.name}"${anim}` };
-  return { action: 'NAVIGATE', target, preserveScroll: a.transitionPreserveScroll || undefined, ...base, text: `navigates to "${target?.name}" (${target?.id})${anim}` };
+  // a link to another variant of the same component set is a variant change ("Change to"), not navigation
+  const tnode = target ? doc.node(target.id) : null;
+  const isVariant = tnode?.type === 'SYMBOL' && doc.componentSet(tnode);
+  if (nt === 'SWAP_STATE' || isVariant) return { action: 'SWAP_STATE', target, ...base, text: `changes to variant "${target?.name}"${anim}` };
+  if (!target) return { action: 'NONE', text: 'no destination (the link has no target in this file)' };
+  return { action: 'NAVIGATE', target, preserveScroll: a.transitionPreserveScroll || undefined, ...base, text: `navigates to "${target.name}" (${target.id})${anim}` };
 }
 
 /** All interactions of a node, one entry per action (flat, backwards compatible). */
@@ -142,7 +168,9 @@ const STATE_PROP = /^(state|status|interaction|interaction state|states)$/i;
 const DEFAULTISH = /^(default|normal|rest|resting|idle|enabled|none|base|static|off|false|no|placeholder)$/i;
 const STATE_VALUE = [
   [/^(hover|hovered|hovering|mouse ?over)$/i, [':hover']],
-  [/^(pressed|press|active|pressing|clicked|down|tap|tapped)$/i, [':active']],
+  [/^(pressed|press|pressing|clicked|down|tap|tapped)$/i, [':active']],
+  // "Active" / "Current" in nav, tabs, breadcrumbs means the current item, not the CSS :active (pressed) state
+  [/^(active|current)$/i, ['[aria-current="page"]', '.is-active']],
   [/^(focus|focused|focussed|focus[- ]visible|keyboard focus)$/i, [':focus-visible']],
   [/^(disabled|inactive|unavailable)$/i, [':disabled', '[aria-disabled="true"]']],
   [/^(selected)$/i, ['[aria-selected="true"]']],
@@ -190,10 +218,17 @@ export function conventionStates(doc, sym) {
 export function flattenStyles(spec, path = '', out = {}) {
   if (!spec) return out;
   out[path] = { ...spec.style, ...(spec.text !== undefined ? { '/* text */': spec.text } : {}) };
+  if (spec.asset) {
+    // SVG/PNG assets: what changes is the image (and its color), not CSS on the <img>
+    out[path] = { '/* asset */': spec.asset, ...(spec.iconColor ? { color: spec.iconColor } : {}) };
+    return out;
+  }
   const seen = {};
   for (const c of spec.children || []) { const k = c.name; seen[k] = (seen[k] || 0) + 1; flattenStyles(c, `${path}${path ? ' > ' : ''}${k}${seen[k] > 1 ? `[${seen[k]}]` : ''}`, out); }
   return out;
 }
+
+const RESET = { background: 'transparent', 'background-color': 'transparent', color: 'inherit', 'box-shadow': 'none', outline: 'none', 'outline-offset': '0', border: 'none', 'border-top': 'none', 'border-right': 'none', 'border-bottom': 'none', 'border-left': 'none', opacity: '1', filter: 'none', 'backdrop-filter': 'none', 'text-decoration': 'none', 'text-shadow': 'none', transform: 'none' };
 
 function diffSpecs(a, b) {
   const changes = {}, shows = [], hides = [];
@@ -202,8 +237,15 @@ function diffSpecs(a, b) {
     if (!pa) { shows.push(p); continue; }
     if (!pb) { hides.push(p); continue; }
     const d = {};
-    for (const prop of new Set([...Object.keys(pa), ...Object.keys(pb)])) if (pa[prop] !== pb[prop]) d[prop] = pb[prop] ?? 'unset';
-    if (Object.keys(d).length) changes[p || '(root)'] = d;
+    const assetA = pa['/* asset */'], assetB = pb['/* asset */'];
+    if (!!assetA !== !!assetB) continue; // drawn differently (image vs layers): no meaningful CSS diff
+    for (const prop of new Set([...Object.keys(pa), ...Object.keys(pb)])) {
+      if (pa[prop] === pb[prop]) continue;
+      if (pb[prop] !== undefined) { d[prop] = pb[prop]; continue; }
+      // property removed in the target state: reset visual ones, ignore layout noise
+      if (RESET[prop]) d[prop] = RESET[prop];
+    }
+    if (Object.keys(d).length) { if (assetB) { d['/* asset */'] = assetB; d['/* asset before */'] = assetA; } changes[p || '(root)'] = d; }
   }
   // only report top-most shown/hidden layers
   const top = list => list.filter(p => !list.some(q => q !== p && p.startsWith(q + ' > ')));

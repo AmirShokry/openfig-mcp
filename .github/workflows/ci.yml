@@ -21,6 +21,20 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      # Figma's "Simple Design System" community file (variables, modes, component properties), from
+      # grida's test fixtures; used by test/render.test.mjs
+      # Optional: if the download fails (file moved, network), those tests skip instead of failing CI.
+      - name: Download Simple Design System fixture
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/fig"
+          if curl -sSfL --retry 3 --max-time 120 -o "$RUNNER_TEMP/fig/sds.fig" https://media.githubusercontent.com/media/gridaco/grida/main/fixtures/test-fig/community/1380235722331273046-figma-simple-design-system.fig \
+             && [ "$(head -c 2 "$RUNNER_TEMP/fig/sds.fig")" = "PK" ]; then
+            echo "SDS_FIG=$RUNNER_TEMP/fig/sds.fig" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Simple Design System fixture unavailable; render tests that use it are skipped"
+          fi
       - run: npm test
       - name: CLI smoke test
         run: node bin/openfig-mcp.mjs frames test/fixtures/basic-shapes.fig

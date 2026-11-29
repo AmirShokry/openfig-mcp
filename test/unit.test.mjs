@@ -203,3 +203,34 @@ test('pseudo-class states from variant naming: hover, focus, disabled, selected'
   assert.equal(map['State=Default, Selected=True'], '[aria-selected="true"]');
   assert.equal(map['State=Hover, Selected=True'], undefined, 'only variants differing in one property');
 });
+
+test('fonts: project fonts folder, @font-face, and an ask-the-user warning for missing ones', async () => {
+  const { locateFonts, fontReport, fontWarning, fontFaceCss } = await import('../src/fonts.mjs');
+  const { copyFileSync, mkdirSync: mk, readdirSync: rd } = await import('fs');
+  // any installed TrueType font stands in for a design font placed in <fig folder>/fonts
+  const sysDirs = [process.env.WINDIR && join(process.env.WINDIR, 'Fonts'), '/usr/share/fonts', '/System/Library/Fonts', '/Library/Fonts'].filter(Boolean);
+  const findTtf = d => { try { for (const e of rd(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isFile() && /\.ttf$/i.test(e.name)) return p; if (e.isDirectory()) { const r = findTtf(p); if (r) return r; } } } catch {} return null; };
+  const ttf = sysDirs.map(findTtf).find(Boolean);
+  const proj = mkdtempSync(join(tmpdir(), 'openfig-fonts-'));
+  try {
+    const fig = join(proj, 'design.fig');
+    const missing = [{ family: 'No Such Font 123', style: 'Semi Bold' }];
+    const rep = fontReport(missing, { figPath: fig });
+    assert.equal(rep[0].installed, false);
+    assert.deepEqual(rep[0].missing, ['Semi Bold']);
+    const warn = fontWarning(rep, { figPath: fig });
+    assert.match(warn, /^Missing fonts \(continue/);
+    assert.match(warn, /falls back to sans-serif/);
+    assert.match(warn, /No Such Font 123: Semi Bold/);
+    assert.ok(warn.includes(join(proj, 'fonts')));
+    if (ttf) {
+      mk(join(proj, 'fonts'));
+      copyFileSync(ttf, join(proj, 'fonts', 'Design.ttf'));
+      const faces = locateFonts([{ family: 'x' }], { figPath: fig }); // unknown family -> not found
+      assert.equal(faces[0].file, null);
+      const { css, copies } = fontFaceCss([{ family: 'My Font', style: 'Bold', weight: 700, italic: false, file: join(proj, 'fonts', 'Design.ttf'), source: 'project' }]);
+      assert.match(css, /@font-face \{ font-family: 'My Font'; src: url\('assets\/fonts\/Design\.ttf'\) format\('truetype'\); font-weight: 700; font-style: normal;/);
+      assert.equal(copies.size, 1);
+    }
+  } finally { rmSync(proj, { recursive: true, force: true }); }
+});

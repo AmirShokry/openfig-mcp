@@ -10,7 +10,7 @@ MCP server (stdio):
 
 CLI:
   openfig-mcp frames  <file.fig> [query]           List pages / frames
-  openfig-mcp export  <file.fig> <frame> [-o dir]  Export frame → index.html, styles.css, tokens.css, assets/, spec.json, preview.png
+  openfig-mcp export  <file.fig> <frame> [-o dir] [--fluid-text]  Export frame → index.html, styles.css, tokens.css, assets/, spec.json, preview.png
   openfig-mcp render  <file.fig> <frame> [-o out.png] [--max 1600]
   openfig-mcp tokens  <file.fig> [--json]          Design tokens as CSS variables (or JSON)
   openfig-mcp components <file.fig> [query]
@@ -52,6 +52,7 @@ if (!CMDS.has(argv[0])) {
   const out = flag('-o') ?? flag('--out');
   const max = +flag('--max', 1600);
   const asJson = bool('--json');
+  const fluid = bool('--fluid-text');
   const [file, arg] = argv;
   if (!file) { console.error(HELP); process.exit(1); }
   const f = await FigFile.open(file);
@@ -59,7 +60,7 @@ if (!CMDS.has(argv[0])) {
     if (cmd === 'frames') {
       for (const fr of f.listFrames({ query: arg })) console.log(`${fr.id.padEnd(10)} ${fr.kind.padEnd(13)} ${fr.size.padEnd(10)} ${fr.page}${fr.group ? ' / ' + fr.group : ''} / ${fr.name}${fr.flowStart ? '  ▶ ' + fr.flowStart : ''}`);
     } else if (cmd === 'export') {
-      const r = await f.getFrame(arg, { outDir: out });
+      const r = await f.getFrame(arg, { outDir: out, textSizing: fluid ? 'fluid' : 'exact' });
       console.log(r.summary);
       console.log(`Exported to ${r.dir}`);
     } else if (cmd === 'render') {

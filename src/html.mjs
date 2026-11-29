@@ -18,9 +18,10 @@ export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote =
     if (!body) return null;
     if (classes.has(body)) return classes.get(body);
     const base = (spec.component && !AUTO_NAME.test(spec.component.name) ? spec.component.name : !AUTO_NAME.test(spec.name) && spec.type !== 'TEXT' ? spec.name : spec.type === 'TEXT' ? 'text' : spec.type.toLowerCase()).slice(0, 32);
-    let name = slug(base) || 'el', i = 2;
-    if (/^\d/.test(name)) name = 'n-' + name;
-    while (used.has(name)) name = `${slug(base) || 'el'}-${i++}`;
+    // a class can't start with a digit (browsers would drop the whole rule)
+    const stem = /^\d/.test(slug(base) || 'el') ? `n-${slug(base)}` : (slug(base) || 'el');
+    let name = stem, i = 2;
+    while (used.has(name)) name = `${stem}-${i++}`;
     used.add(name); classes.set(body, name);
     const notes = Object.entries(spec.style || {}).filter(([k]) => k.startsWith('/*')).map(([k, v]) => `${k.slice(3, -3).trim()}: ${v}`);
     if (notes.length) comments.set(name, notes.join('; '));
@@ -41,6 +42,7 @@ export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote =
       const byTrigger = new Map();
       for (const i of s.interactions) {
         if (i.action === 'SWAP_STATE' && (i.trigger === 'ON_HOVER' || i.trigger === 'ON_PRESS')) continue; // expressed as CSS
+        if (i.action === 'NONE') continue; // no destination: nothing to wire up
         const k = `data-on-${(i.trigger === 'ON_KEY_DOWN' ? 'key' : i.trigger === 'AFTER_TIMEOUT' ? 'timeout' : i.trigger.replace(/^ON_/, '')).toLowerCase().replace(/_/g, '-')}`;
         const v = `${i.action}${i.target ? ` ${i.target.name} (${i.target.id})` : i.url ? ` ${i.url}` : i.variable ? ` ${i.variable}=${i.value}` : ''}${i.keys ? ` [${i.keys.join('+')}]` : ''}`;
         byTrigger.set(k, byTrigger.has(k) ? `${byTrigger.get(k)}; ${v}` : v);
@@ -48,6 +50,7 @@ export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote =
       for (const [k, v] of byTrigger) a.push(`${k}="${esc(v)}"`);
     }
     if (s.scroll) a.push(`data-scroll="${s.scroll}"`);
+    for (const [col, mode] of Object.entries(s.modes || {})) a.push(`data-${col}="${esc(mode)}"`);
     const st = inline(s.box);
     if (st) a.push(`style="${esc(st)}"`);
     return a.join(' ');
@@ -99,8 +102,13 @@ export function statesToCss(states) {
     if (s.durationMs && s.transition && s.transition !== 'INSTANT_TRANSITION') out.push(`${base}, ${base} * { transition: all ${s.durationMs}ms ${s.easing || 'ease'}; } /* Figma: ${s.transition} */`);
     const sels = suffix => s.pseudo.map(p => `${base}${p}${suffix}`).join(', ');
     for (const [path, changes] of Object.entries(s.changes)) {
-      const decls = decl(changes).join('; ');
       const suffix = path === '(root)' ? '' : ' ' + path.split(' > ').map(p => `[data-name="${cssStr(p.replace(/\[\d+\]$/, ''))}"]`).join(' ');
+      if (changes['/* asset */']) {
+        // an icon/image changes: CSS can't recolor an <img>; swap the file or inline the SVG with currentColor
+        out.push(`/*   ${(path || 'root').replace(/\*\//g, '* /')}: icon becomes ${changes['/* asset */']}${changes.color ? ` (color ${changes.color})` : ''} — inline the SVG with fill="currentColor" and set color, or swap the src */`);
+        continue;
+      }
+      const decls = decl(changes).join('; ');
       if (decls) out.push(`${sels(suffix)} { ${decls}; }`);
     }
     if (s.shows) out.push(`/*   shows: ${s.shows.join(', ').replace(/\*\//g, '* /')} (only exists in the target variant: render it conditionally) */`);

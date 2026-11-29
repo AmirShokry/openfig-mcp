@@ -92,10 +92,13 @@ const frameArg = z.string().describe('Frame/node to use: a node id like "1:234",
 const INSTRUCTIONS = `openfig-mcp reads Figma .fig files locally (no Figma API token) and returns design data ready for implementation.
 Typical workflow:
 1. list_frames → pick the screen/frame (ids look like "1:234"; Figma URLs with node-id also work).
-2. get_frame → summary (fonts, components, tokens, hover/press states, animations, navigation/modals) + HTML/CSS reproduction. It also writes index.html, styles.css, tokens.css, spec.json, preview.png and assets/ (SVG icons, images) to disk — reference those asset files directly and read the files for full detail.
-3. render_frame to SEE the design (PNG) and compare with your implementation.
-Other tools: get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.
-Treat the generated HTML as a precise reference for sizes, spacing, colors and structure; rewrite it into idiomatic components (flex layouts, semantic tags, the project's framework) rather than copying absolute positioning verbatim.`;
+2. get_frame → the design data, taken directly from the file: summary (fonts, components + property values, tokens, hover/press/disabled states, animations, navigation/modals), spec.json and an HTML/CSS reproduction. Files: index.html, styles.css, tokens.css, fonts.css, spec.json, assets/ (SVG icons, images, fonts).
+3. Build from the DATA, not from the HTML: the values in the summary and spec.json (every layer's box, auto-layout, padding, gap, colors, typography, text, component props) are exact. The HTML reproduction is a reference: its layout matches Figma, but a few Figma features have no exact CSS equivalent (angular/diamond gradients, gradient strokes, background blur, some blend modes) and are approximated there. Never estimate values from an image. Reuse the exported assets and tokens; write idiomatic components (flex layouts, semantic tags, the project's framework) instead of copying absolute positioning.
+4. Tag the elements you build with the Figma ids (data-figma-id="<id>", the data-id values in the export / ids in spec.json) — at least the frame root, sections, components and text.
+5. VERIFY at the end: run your implementation (dev server URL or an .html file) and call verify_implementation with the frame. It compares every tagged element with Figma's geometry and the page's pixels with the design, and lists what is off. Fix the listed items from the exact data and verify again until it reports a match (or only differences you can explain, e.g. fonts not installed).
+6. Fonts: the export includes every design font found locally (fonts.css + assets/fonts). A missing font never blocks the work: it falls back to a system font. Keep going; when you finish, tell the user which fonts are missing (the response lists them with where to put the files).
+Optional: render_frame returns a PNG for a quick visual overview; not needed to implement a frame.
+Other tools: check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
 
 export function createServer({ paths = [], cwd, maxChars } = {}) {
   const ws = new Workspace({ paths, cwd });
@@ -169,12 +172,13 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
   tool('get_frame', 'Convert a frame/screen/component (any node) into implementation-ready design data: summary of fonts, components + variants, design tokens, hover/active states, auto-playing animations, navigation and modals, plus an HTML+CSS reproduction. Writes index.html, styles.css, tokens.css, spec.json, DESIGN.md, preview.png and assets/ (SVG icons, images) to disk.', {
     file: fileArg,
     frame: frameArg,
-    outDir: z.string().optional().describe('Where to write the export (default: <fig folder>/figma-export/<frame>-<id>/).'),
+    outDir: z.string().optional().describe('Where to write the export. Default: <OS temp>/openfig-mcp/<file>/<frame>-<id>/ (outside the workspace). Pass a project folder (e.g. "src/assets/figma") to keep the files.'),
     maxChars: maxCharsArg,
     includeHtml: z.boolean().optional().describe('Include HTML/CSS inline in the response (default true).'),
-  }, async ({ file, frame, outDir, maxChars = limit, includeHtml = true }) => {
+    textSizing: z.enum(['exact', 'fluid']).optional().describe('exact (default): text boxes get the size Figma measured, so the layout matches the design exactly. fluid: text that hugs its content is sized by the browser (only exact with the same fonts).'),
+  }, async ({ file, frame, outDir, maxChars = limit, includeHtml = true, textSizing }) => {
     const f = await open(file, frame);
-    const r = await f.getFrame(frame, { outDir, maxChars });
+    const r = await f.getFrame(frame, { outDir, maxChars, textSizing, roots: ws.roots });
     const out = [r.summary];
     if (r.sections.length > 1) {
       out.push(`## Top-level sections (call get_frame on an id to drill in)\n${r.sections.map(s => `- ${s.id} "${s.name}" (${s.type}, ${s.nodes} nodes) ${s.box}`).join('\n')}`);
@@ -187,13 +191,13 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     return text(out.join('\n\n'));
   });
 
-  tool('render_frame', 'Render a frame/node to a PNG image so you can see the design. Returns the image (and saves it if outPath is given).', {
+  tool('render_frame', 'Optional: render a frame/node to a PNG for a visual overview (drawn from the file\'s own geometry and glyph outlines). Not needed for implementation: get_frame has the exact values.', {
     file: fileArg, frame: frameArg,
     maxSize: z.number().int().min(200).max(4096).optional().describe('Max width/height of the returned image in px (default 1600).'),
     outPath: z.string().optional().describe('Also save the PNG here.'),
   }, async ({ file, frame, maxSize = 1600, outPath }) => {
     const f = await open(file, frame);
-    const { png, node, fontWarning: fw } = await f.render(frame, { maxDim: maxSize });
+    const { png, node, fontWarning: fw } = await f.render(frame, { maxDim: maxSize, roots: ws.roots });
     if (outPath) { const { writeFileSync, mkdirSync } = await import('fs'); const { dirname } = await import('path'); mkdirSync(dirname(resolve(outPath)), { recursive: true }); writeFileSync(resolve(outPath), png); }
     return { content: [
       { type: 'image', data: png.toString('base64'), mimeType: 'image/png' },
@@ -201,7 +205,37 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     ] };
   });
 
-  tool('get_design_tokens', 'Get the design tokens of the file: color, text (typography), effect (shadow) styles and Figma variables (collections with modes, e.g. light/dark). Returns CSS custom properties + typography classes, or JSON.', {
+  tool('verify_implementation', 'Verify your implementation against the Figma design. Opens the page (URL or .html file) in Edge/Chrome, compares every element tagged data-figma-id="<Figma id>" with the position and size Figma stored, checks the text, and compares the page pixels with the design. Lists what is off. Call it at the end, fix, and call it again until it matches.', {
+    file: fileArg, frame: frameArg,
+    target: z.string().describe('Where your implementation runs: a URL (e.g. "http://localhost:5173/login") or a path to an .html file.'),
+    selector: z.string().optional().describe('CSS selector of the element that represents the frame (default: [data-figma-id="<frame id>"], else the first element in <body>).'),
+    tolerance: z.number().min(0).optional().describe('Allowed difference in px (default 0.5).'),
+    waitMs: z.number().int().min(0).optional().describe('Extra time to wait after load (animations, data), in ms.'),
+    outDir: z.string().optional().describe('Where to write implementation.png, design.png and diff.png (default: next to the frame export in the OS temp dir).'),
+  }, async ({ file, frame, target, selector, tolerance, waitMs, outDir }) => {
+    const f = await open(file, frame);
+    const { verifyImplementation, verifyReport } = await import('./verify.mjs');
+    const { exportRoot } = await import('./api.mjs');
+    const dir = outDir || join(exportRoot(), 'verify', String(frame).replace(/[^a-z0-9]+/gi, '-').slice(0, 60));
+    const r = await verifyImplementation(f, frame, target, { selector, tolerance, waitMs, outDir: dir });
+    return text(verifyReport(r));
+  });
+
+  tool('check_fonts','List the fonts a frame (or the whole file) needs, the font file found for each (project fonts/ folder, OPENFIG_MCP_FONT_DIRS or installed fonts), and which are missing (those fall back to system fonts; mention them to the user when you finish).', {
+    file: fileArg,
+    frame: z.string().optional().describe('Frame/node (id, Figma URL or name). Omit for every font used in the file.'),
+  }, async ({ file, frame }) => {
+    await refreshRoots();
+    const f = await open(file, frame);
+    const r = f.checkFonts(frame, { roots: ws.roots });
+    const lines = [`# Fonts ${frame ? `for "${frame}"` : `in ${f.doc.name}`}`, ''];
+    for (const l of r.located) lines.push(`- ${l.family} ${l.style}: ${l.file ? `found (${l.source === 'system' ? 'installed' : l.source === 'env' ? 'OPENFIG_MCP_FONT_DIRS' : 'project fonts'}) ${l.file}` : 'MISSING'}`);
+    lines.push('', `Searched: ${[...r.dirs.project, ...r.dirs.env].join(', ') || '(no project font folders)'} and the fonts installed on this machine.`);
+    if (r.warning) lines.push('', r.warning);
+    return text(lines.join('\n'));
+  });
+
+  tool('get_design_tokens','Get the design tokens of the file: color, text (typography), effect (shadow) styles and Figma variables (collections with modes, e.g. light/dark). Returns CSS custom properties + typography classes, or JSON.', {
     file: fileArg,
     format: z.enum(['css', 'json']).optional().describe('css (default) or json'), maxChars: maxCharsArg,
   }, async ({ file, format = 'css' }) => {
@@ -246,7 +280,7 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
       lines.push(`\n## Interaction states`);
       for (const s of states) lines.push(`- ${s.triggerText || s.trigger}${s.pseudo ? ` (${s.pseudo.join(', ')})` : ''}: [${Object.entries(s.via || s.from).map(([k, x]) => `${k}=${x}`).join(', ')}] → [${Object.entries(s.to).map(([k, x]) => `${k}=${x}`).join(', ')}] ${s.transition || ''} ${s.durationMs ? s.durationMs + 'ms' : ''} ${s.easing || ''}${s.shows ? `\n    shows: ${s.shows.join(', ')}` : ''}${s.hides ? `\n    hides: ${s.hides.join(', ')}` : ''}\n    ${JSON.stringify(s.changes).slice(0, 600)}`);
     }
-    const r = await f.getFrame(node, { outDir, maxChars });
+    const r = await f.getFrame(node, { outDir, maxChars, roots: ws.roots });
     lines.push(`\n## Export\n${r.dir}\n\n## styles.css\n\`\`\`css\n${r.css}\n\`\`\`\n\n## HTML${r.truncatedDepth ? ` (collapsed below depth ${r.truncatedDepth}; full: ${r.files.html})` : ''}\n\`\`\`html\n${r.html}\n\`\`\``);
     return text(lines.join('\n'));
   });
@@ -280,7 +314,7 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     argsSchema: { frame: z.string().describe('Frame name, id or Figma URL'), file: z.string().optional().describe('.fig file (optional)'), stack: z.string().optional().describe('e.g. "React + Tailwind"') },
   }, ({ frame, file, stack }) => ({ messages: [{ role: 'user', content: { type: 'text', text:
     `Implement the Figma frame "${frame}"${file ? ` from ${file}` : ''}${stack ? ` using ${stack}` : ' using this project\'s framework and conventions'}.\n` +
-    `1. Call get_frame for it (and render_frame to see it).\n2. Reuse the exported assets (SVG icons, images) from the export folder and the tokens from tokens.css (map them to the project's theme).\n3. Build reusable components for repeated Figma components (see "Components used") and implement the hover/active states and animations listed in the summary.\n4. Use flexbox/grid layouts instead of absolute positioning where the design uses auto-layout; keep exact spacing, sizes, colors and typography.\n5. Render your result and compare against preview.png; fix differences.` } }] }));
+    `1. Call get_frame for it. Build from its data — the summary and spec.json hold the exact values from the file (boxes, auto-layout, padding, gap, colors, typography, text, component props). Use the HTML reproduction only as a reference; it approximates a few effects CSS can't express.\n2. Reuse the exported assets (SVG icons, images, fonts) from the export folder and the tokens from tokens.css (map them to the project's theme).\n3. Build reusable components for repeated Figma components (see "Components used") and implement the hover/active/disabled states and animations listed in the summary.\n4. Use flexbox/grid layouts where the design uses auto-layout; keep exact spacing, sizes, colors and typography.\n5. Put data-figma-id="<Figma id>" on the elements you build (the data-id values in the export): the frame root, sections, components and text.\n6. Run your implementation and call verify_implementation with this frame and its URL or .html file. Fix everything it lists using the exact data, and verify again until it reports a match.\n7. If the summary lists missing fonts, keep the fallback and tell the user at the end which fonts to add and where.` } }] }));
 
   return server;
 }

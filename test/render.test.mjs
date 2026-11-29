@@ -1,0 +1,166 @@
+// Rendering and component-resolution tests against Figma's "Simple Design System" community file
+// (variables, modes, component properties, nested instance swaps). The file is not committed:
+// CI downloads it (see .github/workflows/ci.yml); locally set SDS_FIG or put it in ../fixtures-extra.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, mkdtempSync, rmSync, readdirSync } from 'fs';
+import { join, dirname, resolve } from 'path';
+import { tmpdir } from 'os';
+import { fileURLToPath } from 'url';
+import { PNG } from 'pngjs';
+import ssimPkg from 'ssim.js';
+import { FigFile } from '../src/index.mjs';
+import { renderSvg, svgToPng } from '../src/render.mjs';
+import { springEasing, describeAction } from '../src/interactions.mjs';
+
+const ssim = ssimPkg.ssim || ssimPkg.default?.ssim || ssimPkg;
+const here = dirname(fileURLToPath(import.meta.url));
+const SDS = process.env.SDS_FIG || resolve(here, '..', '..', 'fixtures-extra', '1380235722331273046-figma-simple-design-system.fig');
+const skip = existsSync(SDS) ? false : 'Simple Design System .fig not available (set SDS_FIG)';
+
+let fig;
+const open = async () => (fig ||= await FigFile.open(SDS));
+const decode = buf => PNG.sync.read(buf);
+
+test('cover renders like Figma\'s own thumbnail (glyph outlines, no fonts needed)', { skip }, async () => {
+  const f = await open();
+  const cover = f.doc.children(f.doc.pages()[0]).find(n => n.type === 'FRAME' && Math.abs(n.transform?.m02 || 0) < 1 && Math.abs(n.transform?.m12 || 0) < 1);
+  const r = await renderSvg(f.doc, cover);
+  assert.equal(r.stats.textFallback, 0);
+  assert.ok(r.stats.glyphs > 10);
+  assert.doesNotMatch(r.svg, /<text|NaN/);
+  // meta.json: the thumbnail is Figma's render of this 1920x1080 frame at 400x225
+  assert.ok(f.doc.deck.thumbnail, 'thumbnail.png in the .fig');
+  const thumb = decode(Buffer.from(f.doc.deck.thumbnail));
+  const ours = decode(await svgToPng(r.svg, { maxDim: thumb.width }));
+  assert.equal(ours.width, thumb.width);
+  const h = Math.min(ours.height, thumb.height);
+  const crop = img => ({ data: img.data.subarray(0, img.width * h * 4), width: img.width, height: h });
+  const { mssim } = ssim(crop(ours), crop(thumb));
+  assert.ok(mssim > 0.9, `SSIM vs Figma thumbnail ${mssim}`);
+});
+
+test('component properties: text, instance swap and boolean values are applied', { skip }, async () => {
+  const f = await open();
+  const out = mkdtempSync(join(tmpdir(), 'openfig-sds-'));
+  try {
+    const r = await f.getFrame('227:18235', { outDir: out, maxChars: 200000 });
+    const html = readFileSync(join(out, 'index.html'), 'utf8');
+    for (const label of ['Would you like to upgrade?', 'View planned updates', 'Update to version 3.0']) assert.ok(html.includes(label), label);
+    assert.doesNotMatch(html, />Button</, 'default "Button" labels must be replaced by the property values');
+    // the close button's icon is swapped to "X" (default is a star)
+    assert.match(html, /src="assets\/x\.svg"[^>]*data-name="X"|data-name="X"[^>]*src="assets\/x\.svg"|alt="X"/);
+    // identical icons share one file
+    assert.equal(readdirSync(join(out, 'assets')).filter(n => /^checkbox(-\d+)?\.svg$/.test(n)).length, 2); // default + disabled state
+    // every var() used is defined, nothing defined twice in :root
+    const tokens = readFileSync(join(out, 'tokens.css'), 'utf8'), css = readFileSync(join(out, 'styles.css'), 'utf8');
+    const defined = new Set([...tokens.matchAll(/^\s*(--[\w-]+)\s*:/gm)].map(m => m[1]));
+    const undef = [...new Set([...(css + tokens + html).matchAll(/var\((--[\w-]+)/g)].map(m => m[1]))].filter(v => !defined.has(v));
+    assert.deepEqual(undef, []);
+    const root = tokens.split(/\n\}/)[0];
+    const rootDefs = [...root.matchAll(/^\s*(--[\w-]+)\s*:/gm)].map(m => m[1]);
+    assert.equal(new Set(rootDefs).size, rootDefs.length);
+    assert.doesNotMatch(css + html, /NaN|border-radius: \d{5,}px/);
+    // hover rules are real changes; instant transitions have no fake duration/easing
+    assert.match(css, /\[data-component="Button"\]\[data-variant="Variant=Primary, State=Default, Size=Medium"\]:hover \{ background: var\(--color-background-brand-hover\); \}/);
+    assert.doesNotMatch(r.summary, /instant \d+ms|cubic-bezier\(1, 300/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test('nested override bound to a variable renders in the variable\'s color (checkbox check is white)', { skip }, async () => {
+  const f = await open();
+  const sym = f.doc.nodes.find(n => n.type === 'SYMBOL' && n.name === 'State=Default, Value Type=Checked' && f.doc.componentSet(n)?.name === 'Checkbox Field');
+  const r = await renderSvg(f.doc, sym);
+  assert.match(r.svg, /fill="#f5f5f5"/); // check mark: Text/Brand/On Brand
+  assert.match(r.svg, /fill="#2c2c2c"/); // box
+});
+
+test('swapped variant takes the new variant\'s fills (Neutral button is light, not Primary dark)', { skip }, async () => {
+  const f = await open();
+  const r = await renderSvg(f.doc, f.findNode('522:11573'));
+  assert.equal(r.stats.textFallback, 0);
+  // the card's "Read this article" button: Button Group swaps it to Variant=Neutral (#e3e3e3), the
+  // instance layer still carries the Primary variant's dark fill
+  const card = r.svg.slice(r.svg.lastIndexOf('data-name="Button Group"'));
+  assert.match(card.slice(0, 400), /fill="#e3e3e3"/);
+});
+
+test('layers fully outside the visible area are skipped (no resvg crash)', { skip }, async () => {
+  const f = await open();
+  const r = await renderSvg(f.doc, f.findNode('227:18235'));
+  assert.ok(r.stats.culled > 0);
+  const png = await svgToPng(r.svg, { maxDim: 800 });
+  assert.ok(png.length > 1000);
+});
+
+test('every frame of the file renders without errors or font fallback', { skip, timeout: 300000 }, async () => {
+  const f = await open();
+  let fallback = 0, n = 0;
+  for (const fr of f.listFrames({ includeComponents: true }).slice(0, 150)) {
+    const r = await renderSvg(f.doc, f.findNode(fr.id));
+    fallback += r.stats.textFallback; n++;
+    const attrs = r.svg.replace(/data:[^"]+/g, ''); // base64 images can contain any letters
+    assert.doesNotMatch(attrs, /\bNaN\b|\bundefined\b/, fr.id);
+  }
+  assert.equal(fallback, 0);
+  assert.ok(n > 50);
+});
+
+test('interactions: no-destination links, variant targets, springs', async () => {
+  const doc = { node: () => null, variable: () => null, variableSet: () => null, componentSet: () => null };
+  assert.equal(describeAction(doc, { connectionType: 'INTERNAL_NODE', navigationType: 'NAVIGATE' }).action, 'NONE');
+  assert.doesNotMatch(describeAction(doc, { connectionType: 'INTERNAL_NODE' }).text, /undefined/);
+  const variant = { guid: { sessionID: 1, localID: 2 }, name: 'State=Hover', type: 'SYMBOL' };
+  const doc2 = { ...doc, node: id => (id === '1:2' ? variant : null), componentSet: n => (n === variant ? { name: 'Link' } : null) };
+  const a = describeAction(doc2, { connectionType: 'INTERNAL_NODE', navigationType: 'NAVIGATE', transitionNodeID: { sessionID: 1, localID: 2 } });
+  assert.equal(a.action, 'SWAP_STATE');
+  const spring = describeAction(doc, { connectionType: 'BACK', transitionType: 'SMART_ANIMATE', transitionDuration: 0.6, easingType: 'QUICK_SPRING', easingFunction: [1, 300, 20, 0] });
+  assert.match(spring.easing, /^linear\(0, /);
+  assert.match(springEasing(1, 300, 20, 600), /, 1\)$/);
+  const instant = describeAction(doc, { connectionType: 'BACK', transitionType: 'INSTANT_TRANSITION', transitionDuration: 0.744, easingFunction: [1, 300, 20, 0] });
+  assert.equal(instant.durationMs, undefined);
+  assert.equal(instant.easing, undefined);
+});
+
+test('property values stored only in varValue (value: {}) are read', async () => {
+  const { FigDoc } = await import('../src/doc.mjs');
+  const doc = Object.create(FigDoc.prototype);
+  doc.symbolByKey = new Map([['abc', { guid: { sessionID: 13, localID: 27700 } }]]);
+  doc.variable = () => null;
+  // shapes from openfig-causes.md: Icon Button swap, label text, boolean toggle
+  assert.deepEqual(doc.propValue({ defID: { sessionID: 4527, localID: 5 }, value: {}, varValue: { value: { symbolIdValue: { guid: { sessionID: 13, localID: 27700 } } } } }), { guidValue: { sessionID: 13, localID: 27700 } });
+  assert.deepEqual(doc.propValue({ value: {}, varValue: { value: { textDataValue: { characters: 'Select module' } } } }), { textValue: { characters: 'Select module' } });
+  assert.deepEqual(doc.propValue({ value: {}, varValue: { value: { boolValue: false } } }), { boolValue: false });
+  assert.deepEqual(doc.propValue({ value: {}, varValue: { value: { symbolIdValue: { assetRef: { key: 'abc' } } } } }), { guidValue: { sessionID: 13, localID: 27700 } });
+  assert.equal(doc.propValue({ value: {} }), null);
+});
+
+test('CSS: min/max size, vertical trim, NaN-free derived sizes', async () => {
+  const { Converter } = await import('../src/convert.mjs');
+  const conv = Object.create(Converter.prototype);
+  conv.pinTextBoxes = false;
+  const box = conv.boxCss({ type: 'FRAME', size: { x: 39, y: 80 }, stackMode: 'HORIZONTAL', stackCounterSizing: 'RESIZE_TO_FIT_WITH_IMPLICIT_SIZE', minSize: { value: { x: 0, y: 80 } } }, null, true, []);
+  assert.equal(box['min-height'], '80px');
+  assert.equal(box['min-width'], undefined);
+  const { typographyCss } = await import('../src/tokens.mjs');
+  assert.equal(typographyCss({ fontName: { family: 'Whyte', style: 'Regular' }, fontSize: 188, leadingTrim: 'CAP_HEIGHT' })['text-box'], 'trim-both cap alphabetic');
+  const css = typographyCss({ fontName: { family: 'Inter', style: 'Regular' }, fontSize: 14, textDecoration: 'UNDERLINE', textUnderlineOffset: { value: 3, units: 'PIXELS' }, textDecorationThickness: { value: 1.5, units: 'PIXELS' } });
+  assert.equal(css['text-underline-offset'], '3px');
+  assert.equal(css['text-decoration-thickness'], '1.5px');
+  const map = conv.overrideMap({ derivedSymbolData: [{ guidPath: { guids: [{ sessionID: 1, localID: 2 }] }, size: { x: NaN, y: NaN }, fillGeometry: [] }] });
+  assert.equal(map.get('1:2').size, undefined);
+});
+
+test('a style override covering the whole text applies to the node (Link underline)', async () => {
+  const { Converter } = await import('../src/convert.mjs');
+  const conv = Object.create(Converter.prototype);
+  conv.doc = { styleRef: ref => (ref?.guid?.localID === 9 ? { name: 'Body/Strong', fontName: { family: 'Inter', style: 'Bold' } } : null) };
+  const n = { type: 'TEXT', textData: { characters: 'Files', characterStyleIDs: [1, 1, 1, 1, 1], styleOverrideTable: [{ styleID: 1, textDecoration: 'UNDERLINE', styleIdForText: { guid: { sessionID: 1, localID: 9 } } }] } };
+  const out = conv.wholeTextStyle(n);
+  assert.equal(out.textDecoration, 'UNDERLINE');
+  assert.equal(out.fontName.style, 'Bold');
+  assert.equal(out._textStyle.name, 'Body/Strong');
+  // partial runs stay runs (the node is returned unchanged)
+  const partial = { ...n, textData: { ...n.textData, characterStyleIDs: [1, 1, 0, 0, 0] } };
+  assert.equal(conv.wholeTextStyle(partial), partial);
+});

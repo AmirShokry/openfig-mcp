@@ -21,8 +21,9 @@
   },
   "scripts": {
     "start": "node bin/openfig-mcp.mjs",
-    "test": "node --test test/unit.test.mjs test/server.test.mjs test/mcp.test.mjs",
-    "fidelity": "node test/fidelity.mjs"
+    "test": "node --test test/unit.test.mjs test/server.test.mjs test/render.test.mjs test/mcp.test.mjs",
+    "fidelity": "node test/fidelity.mjs",
+    "compare-figma": "node test/compare-figma.mjs"
   },
   "keywords": [
     "figma",
@@ -47,9 +48,7 @@
     "@modelcontextprotocol/sdk": "^1.27.1",
     "@resvg/resvg-wasm": "^2.6.2",
     "openfig-core": "^0.4.1",
-    "zod": "^3.25.0 || ^4.0.0"
-  },
-  "devDependencies": {
+    "zod": "^3.25.0 || ^4.0.0",
     "playwright-core": "^1.59.1",
     "pngjs": "^7.0.0",
     "ssim.js": "^3.5.0"

@@ -3,9 +3,89 @@ import { cssColor, gid, idOf, r2, hex, slug, sniffExt, fontWeight, NULL_GUID } f
 import { TokenRegistry, effectsCss, typographyCss } from './tokens.mjs';
 import { describeInteractions, variantStates as variantStatesImpl, animationLoops, flattenStyles } from './interactions.mjs';
 
+// properties an instance takes from its component (see Converter.instanceNode)
+export const INSTANCE_SELF = ['fillPaints', 'strokePaints', 'effects', 'cornerRadius', 'rectangleCornerRadiiIndependent', 'rectangleTopLeftCornerRadius', 'rectangleTopRightCornerRadius', 'rectangleBottomLeftCornerRadius', 'rectangleBottomRightCornerRadius', 'frameMaskDisabled', 'strokeWeight', 'strokeAlign', 'opacity', 'blendMode', 'borderStrokeWeightsIndependent', 'borderTopWeight', 'borderRightWeight', 'borderBottomWeight', 'borderLeftWeight', 'dashPattern', 'styleIdForFill', 'styleIdForStrokeFill', 'styleIdForEffect', 'stackMode', 'stackSpacing', 'stackPadding', 'stackHorizontalPadding', 'stackVerticalPadding', 'stackPaddingRight', 'stackPaddingBottom', 'stackPrimaryAlignItems', 'stackCounterAlignItems', 'stackPrimarySizing', 'stackCounterSizing', 'stackWrap', 'stackCounterSpacing', 'variableConsumptionMap', 'prototypeInteractions', 'variableModeBySetMap'];
 const VECTORISH = new Set(['VECTOR', 'STAR', 'LINE', 'REGULAR_POLYGON', 'BOOLEAN_OPERATION']);
 const CONTAINERS = new Set(['FRAME', 'SYMBOL', 'INSTANCE', 'SECTION', 'GROUP']);
 export const AUTO_NAME = /^(frame|group|rectangle|ellipse|vector|line|star|polygon|union|subtract|intersect|exclude|mask group|component|instance|image|layer|property 1=.*)( \d+)?$/i;
+
+const fin = v => (Number.isFinite(v) ? v : 0);
+
+/**
+ * A cropped image fill (scale mode "Crop", stored as STRETCH + a transform from the layer's unit box
+ * into the image's unit box) as CSS background size/position in px. null when not cropped or rotated.
+ */
+export function imageCrop(p, w, h) {
+  const t = p.transform;
+  if (p.imageScaleMode !== 'STRETCH' || !t) return null;
+  if (Math.abs(t.m01) > 1e-6 || Math.abs(t.m10) > 1e-6 || !(t.m00 > 0) || !(t.m11 > 0)) return null;
+  if (Math.abs(t.m00 - 1) < 1e-6 && Math.abs(t.m11 - 1) < 1e-6 && Math.abs(t.m02) < 1e-6 && Math.abs(t.m12) < 1e-6) return null;
+  const bw = fin(w) / t.m00, bh = fin(h) / t.m11; // full image size in layer px
+  return { w: r2(bw), h: r2(bh), x: r2(-t.m02 * bw), y: r2(-t.m12 * bh) };
+}
+
+/** A layer's box in its parent as Figma laid it out (axis-aligned; rotated layers use their bounds). */
+function figBox(n) {
+  const rb = rotatedBox(n);
+  if (rb) return { x: rb.x, y: rb.y, w: rb.w, h: rb.h };
+  return { x: fin(n.transform?.m02), y: fin(n.transform?.m12), w: fin(n.size?.x), h: fin(n.size?.y) };
+}
+
+/**
+ * Auto-layout children are placed by flexbox (gap, padding, alignment). Where Figma's stored position
+ * differs from that (Figma rules CSS can't express, e.g. how a zero-width divider takes space), add
+ * the exact difference as a margin so every child lands where Figma put it.
+ */
+function alignToFigma(parent, children) {
+  const mode = parent.stackMode;
+  if ((mode !== 'HORIZONTAL' && mode !== 'VERTICAL') || parent.stackWrap === 'WRAP') return;
+  const H = mode === 'HORIZONTAL';
+  const pos = H ? 'x' : 'y', size = H ? 'w' : 'h', side = H ? 'margin-left' : 'margin-top';
+  const start = H ? fin(parent.stackHorizontalPadding) : fin(parent.stackVerticalPadding);
+  let gap = fin(parent.stackSpacing);
+  let startAligned = !parent.stackPrimaryAlignItems || parent.stackPrimaryAlignItems === 'MIN';
+  if (/^SPACE_/.test(parent.stackPrimaryAlignItems || '')) {
+    // Figma "auto" spacing = CSS space-between, except: one item is centered by Figma (CSS: start), and
+    // content wider than the frame overlaps in Figma (CSS: packed from the start). Correct those.
+    const flow = children.filter(c => c.box?.position !== 'absolute' && c._fig);
+    const end = H ? fin(parent.stackPaddingRight ?? parent.stackHorizontalPadding) : fin(parent.stackPaddingBottom ?? parent.stackVerticalPadding);
+    const free = fin(H ? parent.size?.x : parent.size?.y) - start - end - flow.reduce((a, c) => a + c._fig[size], 0);
+    if (flow.length > 1 && free >= 0) return; // browser distributes the space like Figma
+    gap = 0; startAligned = true;
+  }
+  let prev = null;
+  for (const c of children) {
+    if (c.box?.position === 'absolute' || !c._fig) continue;
+    const predicted = prev ? prev[pos] + prev[size] + gap : startAligned ? start : null;
+    if (predicted !== null) {
+      const delta = c._fig[pos] - predicted;
+      if (Math.abs(delta) > 0.01) {
+        // existing margin (a negative gap, a line's padding) + the difference
+        c.box[side] = `${r2((parseFloat(c.box[side]) || 0) + delta)}px`;
+      }
+    }
+    prev = c._fig;
+  }
+}
+
+/**
+ * For a rotated or flipped layer: its axis-aligned bounding box in the parent ({ x, y, w, h }), the
+ * matrix that draws the layer inside that box, and padding for zero-width lines. null when upright.
+ */
+export function rotatedBox(n) {
+  const t = n.transform;
+  if (!t || (Math.abs(t.m01) < 1e-3 && Math.abs(t.m10) < 1e-3 && t.m00 > 0 && t.m11 > 0)) return null;
+  const w = fin(n.size?.x), h = fin(n.size?.y);
+  const pts = [[0, 0], [w, 0], [0, h], [w, h]].map(([x, y]) => [t.m00 * x + t.m01 * y, t.m10 * x + t.m11 * y]);
+  const x0 = Math.min(...pts.map(p => p[0])), y0 = Math.min(...pts.map(p => p[1]));
+  const bw = Math.max(...pts.map(p => p[0])) - x0, bh = Math.max(...pts.map(p => p[1])) - y0;
+  const stroke = Math.ceil(Math.max(1, n.strokeWeight || 0) / 2);
+  const pad = { w: bw < 1 ? stroke : 0, h: bh < 1 ? stroke : 0 };
+  return { x: fin(t.m02) + x0, y: fin(t.m12) + y0, w: bw, h: bh, pad,
+    matrix: { m00: t.m00, m01: t.m01, m02: pad.w - x0, m10: t.m10, m11: t.m11, m12: pad.h - y0 } };
+}
+/** A layer's key inside instances: its override key (what Figma uses in instance-path ids and overrides). */
+export const keyOf = raw => (raw.overrideKey && raw.overrideKey.sessionID !== NULL_GUID ? gid(raw.overrideKey) : idOf(raw));
 
 // ---------------------------------------------------------------- paints
 function invert(t) {
@@ -37,7 +117,15 @@ function gradientCss(p, w, h, reg) {
   const stops = stopsSrc.map(s => `${stopColor(s, p, reg)} ${r2(s.position * 100)}%`).join(', ');
   if (p.type === 'GRADIENT_RADIAL' || p.type === 'GRADIENT_DIAMOND') {
     const [rx1, ry1] = apply(inv, 1, 0.5), [rx2, ry2] = apply(inv, 0.5, 1);
-    const rx = Math.hypot((rx1 - cx) * w, (ry1 - cy) * h), ry = Math.hypot((rx2 - cx) * w, (ry2 - cy) * h);
+    const RAD = 1; // Figma's handles sit on the ellipse's edge (measured against Figma exports)
+    const rx = RAD * Math.hypot((rx1 - cx) * w, (ry1 - cy) * h), ry = RAD * Math.hypot((rx2 - cx) * w, (ry2 - cy) * h);
+    // a rotated or skewed ellipse can't be a CSS radial-gradient: draw it exactly as an SVG background
+    const ax = (rx1 - cx) * w, ay = (ry1 - cy) * h, bx = (rx2 - cx) * w, by = (ry2 - cy) * h;
+    if ((Math.abs(ay) > 0.5 || Math.abs(bx) > 0.5) && w > 0 && h > 0) {
+      const svgStops = stopsSrc.map(s => `<stop offset='${r2(s.position)}' stop-color='${cssColor(s.color, 1).replace(/'/g, '')}' stop-opacity='${r2((s.color?.a ?? 1) * (p.opacity ?? 1))}'/>`).join('');
+      const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${r2(w)}' height='${r2(h)}' viewBox='0 0 ${r2(w)} ${r2(h)}' preserveAspectRatio='none'><defs><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='0' cy='0' r='1' gradientTransform='matrix(${[RAD * ax, RAD * ay, RAD * bx, RAD * by, cx * w, cy * h].map(v => r2(v)).join(' ')})'>${svgStops}</radialGradient></defs><rect width='100%' height='100%' fill='url(%23g)'/></svg>`;
+      return `url("data:image/svg+xml,${svg.replace(/"/g, "'").replace(/</g, '%3C').replace(/>/g, '%3E')}") 0 0 / 100% 100% no-repeat`;
+    }
     return `radial-gradient(${r2(rx)}px ${r2(ry)}px at ${r2(cx * 100)}% ${r2(cy * 100)}%, ${stops})`;
   }
   if (p.type === 'GRADIENT_ANGULAR') {
@@ -46,6 +134,33 @@ function gradientCss(p, w, h, reg) {
     return `conic-gradient(from ${from}deg at ${r2(cx * 100)}% ${r2(cy * 100)}%, ${stops})`;
   }
   return `/* ${p.type} */`;
+}
+
+/**
+ * Underline / strikethrough that Figma drew for a text node (derivedTextData.decorations), for the
+ * whole node (styleID null: every decoration) or one style run.
+ */
+function decorationMetrics(n, styleID) {
+  const decos = (n.derivedTextData?.decorations || []).filter(d => styleID === null || styleID === undefined || (d.styleID || 0) === styleID);
+  const rect = decos[0]?.rects?.[0];
+  if (!rect) return null;
+  const base = (n.derivedTextData?.baselines || []).find(b => rect.y >= b.position.y - (b.lineAscent || 0) && rect.y <= b.position.y + (b.lineHeight || 0)) || n.derivedTextData?.baselines?.[0];
+  if (!base) return null;
+  return { underline: rect.y >= base.position.y - 1, offset: rect.y - base.position.y, thickness: rect.h };
+}
+
+function decorationOf(n, styleID) {
+  const decos = (n.derivedTextData?.decorations || []).filter(d => styleID === null || (d.styleID || 0) === styleID);
+  const rect = decos[0]?.rects?.[0];
+  if (!rect) return null;
+  if (styleID === null) {
+    // whole node only when the decoration spans (nearly) all the text
+    const total = (n.derivedTextData?.baselines || []).reduce((a, b) => a + (b.width || 0), 0);
+    const covered = decos.flatMap(d => d.rects || []).reduce((a, r) => a + r.w, 0);
+    if (total && covered < total * 0.9) return null;
+  }
+  const base = (n.derivedTextData?.baselines || []).find(b => rect.y >= b.position.y - (b.lineAscent || 0) && rect.y <= b.position.y + (b.lineHeight || 0)) || n.derivedTextData?.baselines?.[0];
+  return base && rect.y < base.position.y - (base.lineAscent || 10) * 0.15 ? 'line-through' : 'underline';
 }
 
 // ---------------------------------------------------------------- assets
@@ -88,13 +203,22 @@ export class Converter {
     this.interactions = [];
     this.stats = { nodes: 0, hidden: 0, text: 0, instances: 0, vectors: 0, images: 0 };
     this.iconMaxSize = opts.iconMaxSize ?? 64;
-    this.pinTextBoxes = !!opts.pinTextBoxes;
+    // 'exact' (default): text boxes get the size Figma measured, so the layout matches the file whatever
+    // font the browser has. 'fluid': hug-sized text is left to the browser (needs the design's fonts).
+    this.pinTextBoxes = opts.textSizing ? opts.textSizing !== 'fluid' : opts.pinTextBoxes ?? true;
   }
 
   // ---- overrides & component properties
   overrideMap(inst) {
     const m = new Map();
-    for (const o of inst.derivedSymbolData || []) { const k = o.guidPath?.guids?.map(gid).join('/'); if (k) m.set(k, o); }
+    for (const o of inst.derivedSymbolData || []) {
+      const k = o.guidPath?.guids?.map(gid).join('/'); if (!k) continue;
+      // Figma stores NaN sizes/transforms for layers it hasn't laid out: ignore those values
+      let e = o;
+      if (o.size && !(Number.isFinite(o.size.x) && Number.isFinite(o.size.y))) { e = { ...e }; delete e.size; }
+      if (o.transform && !Object.values(o.transform).every(Number.isFinite)) { e = e === o ? { ...e } : e; delete e.transform; }
+      m.set(k, e);
+    }
     for (const o of inst.symbolData?.symbolOverrides || []) {
       const k = o.guidPath?.guids?.map(gid).join('/'); if (!k) continue;
       m.set(k, { ...(m.get(k) || {}), ...o });
@@ -103,22 +227,47 @@ export class Converter {
   }
   applyContext(raw, ctx) {
     let n = raw;
+    const overridden = new Map(); // field -> level index of the outermost override that set it
+    const setKeys = new Set(); // every field an override (or derived data) set on this layer
     if (ctx.levels.length) {
-      const key = raw.overrideKey && raw.overrideKey.sessionID !== NULL_GUID ? gid(raw.overrideKey) : idOf(raw);
+      const key = keyOf(raw);
       for (let i = ctx.levels.length - 1; i >= 0; i--) { // innermost first, outermost wins
         const { map, prefix } = ctx.levels[i];
         const o = map.get([...prefix, key].join('/'));
-        if (o) { n = n === raw ? { ...raw } : n; for (const [k, v] of Object.entries(o)) if (k !== 'guidPath' && k !== 'guid' && k !== 'parentIndex' && k !== 'overrideKey') n[k] = v; }
+        if (o) {
+          n = n === raw ? { ...raw } : n;
+          for (const [k, v] of Object.entries(o)) {
+            if (k === 'guidPath' || k === 'guid' || k === 'parentIndex' || k === 'overrideKey') continue;
+            if (k === 'textData' || k === 'visible' || k === 'overriddenSymbolID') overridden.set(k, i);
+            setKeys.add(k);
+            if (k === 'componentPropAssignments' && n.componentPropAssignments?.length) {
+              // merge by property: the override replaces only the properties it sets
+              const m = new Map(n.componentPropAssignments.map(a => [gid(a.defID), a]));
+              for (const a of v || []) m.set(gid(a.defID), a);
+              n[k] = [...m.values()];
+            } else n[k] = v;
+          }
+        }
       }
     }
+    if (setKeys.size) Object.defineProperty(n, '_overridden', { value: setKeys, enumerable: false });
     if (raw.componentPropRefs?.length && ctx.props.size) {
+      // Property values vs overrides: an override made by an outer instance wins over the property;
+      // an override made by the instance that owns the property wins over its default value only.
+      const owner = ctx.levels.length - 1;
+      const FIELD = { VISIBLE: 'visible', TEXT_DATA: 'textData', OVERRIDDEN_SYMBOL_ID: 'overriddenSymbolID' };
       for (const ref of raw.componentPropRefs) {
         if (ref.isDeleted) continue;
-        const v = ctx.props.get(gid(ref.defID)); if (!v) continue;
+        const id = gid(ref.defID);
+        const v = ctx.props.get(id); if (!v) continue;
+        const field = FIELD[ref.componentPropNodeField];
+        if (!field) continue;
+        const lvl = overridden.get(field);
+        if (lvl !== undefined && (lvl < owner || !ctx.explicit?.has(id))) continue;
         n = n === raw ? { ...raw } : n;
-        if (ref.componentPropNodeField === 'VISIBLE' && v.boolValue !== undefined) n.visible = v.boolValue;
-        else if (ref.componentPropNodeField === 'TEXT_DATA' && v.textValue) n.textData = v.textValue;
-        else if (ref.componentPropNodeField === 'OVERRIDDEN_SYMBOL_ID' && v.guidValue) n.overriddenSymbolID = v.guidValue;
+        if (field === 'visible' && v.boolValue !== undefined) n.visible = v.boolValue;
+        else if (field === 'textData' && v.textValue) n.textData = v.textValue;
+        else if (field === 'overriddenSymbolID' && v.guidValue) n.overriddenSymbolID = v.guidValue;
       }
     }
     return n;
@@ -129,7 +278,9 @@ export class Converter {
     const paints = (n.fillPaints || []).filter(p => p.visible !== false && (p.opacity ?? 1) > 0);
     if (!paints.length) return null;
     const layers = paints.map(p => this.paint(p, w, h)).filter(Boolean).reverse();
-    return layers.join(', ');
+    // CSS allows a plain color only as the bottom background layer (anywhere else the whole
+    // declaration is dropped): color layers above an image or gradient become one-color gradients
+    return layers.map((l, i) => (i < layers.length - 1 && !/(gradient|url)\(/.test(l) ? `linear-gradient(${l}, ${l})` : l)).join(', ');
   }
   paint(p, w, h) {
     if (p.type === 'SOLID') return (p.colorVar && this.tokens.aliasVar(p.colorVar)) || cssColor(p.color, p.opacity ?? 1);
@@ -137,8 +288,10 @@ export class Converter {
     if (p.type === 'IMAGE' && p.image?.hash) {
       this.stats.images++;
       const url = this.assets.image(p);
+      const crop = imageCrop(p, w, h);
+      if (crop) return `url(${url}) ${crop.x}px ${crop.y}px / ${crop.w}px ${crop.h}px no-repeat`;
       const fit = { FILL: 'cover', FIT: 'contain', STRETCH: '100% 100%' }[p.imageScaleMode];
-      if (p.imageScaleMode === 'TILE') return `url(${url}) 0 0 / ${r2((p.originalImageWidth || 100) * (p.scale || 1))}px repeat`;
+      if (p.imageScaleMode === 'TILE') return `url(${url}) 0 0 / ${r2((p.originalImageWidth || 100) * (p.scalingFactor || 1))}px repeat`;
       return `url(${url}) center / ${fit || 'cover'} no-repeat`;
     }
     return null;
@@ -150,18 +303,20 @@ export class Converter {
     const t = n.transform || { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
     const pAuto = parent && parent.stackMode && parent.stackMode !== 'NONE' && parent.stackMode !== 'GRID';
     const inFlow = pAuto && n.stackPositioning !== 'ABSOLUTE';
-    if (!isRoot && !inFlow) { css.position = 'absolute'; css.left = `${r2(t.m02)}px`; css.top = `${r2(t.m12)}px`; }
+    if (!isRoot && !inFlow) { css.position = 'absolute'; css.left = `${r2(fin(t.m02))}px`; css.top = `${r2(fin(t.m12))}px`; }
     if (!isRoot) {
       const isIdentity = Math.abs(t.m00 - 1) < 1e-4 && Math.abs(t.m11 - 1) < 1e-4 && Math.abs(t.m01) < 1e-4 && Math.abs(t.m10) < 1e-4;
       if (!isIdentity) {
         const rot = Math.atan2(t.m10, t.m00), det = t.m00 * t.m11 - t.m01 * t.m10;
-        css.transform = det > 0 && Math.abs(Math.hypot(t.m00, t.m10) - 1) < 1e-3 ? `rotate(${r2(rot * 180 / Math.PI)}deg)` : `matrix(${[t.m00, t.m10, t.m01, t.m11, 0, 0].map(v => r2(v)).join(', ')})`;
+        // a pure rotation only when both axes stay unit-length and perpendicular (else skew/scale: matrix)
+        const pure = det > 0 && Math.abs(Math.hypot(t.m00, t.m10) - 1) < 1e-3 && Math.abs(Math.hypot(t.m01, t.m11) - 1) < 1e-3 && Math.abs(t.m00 * t.m01 + t.m10 * t.m11) < 1e-3;
+        css.transform = pure ? `rotate(${r2(rot * 180 / Math.PI)}deg)` : `matrix(${[t.m00, t.m10, t.m01, t.m11, 0, 0].map(v => +v.toFixed(6)).join(', ')})`;
         css['transform-origin'] = '0 0';
       }
     }
     // every in-flow element is a containing block for its absolutely-positioned children
     if (inFlow) css.position = 'relative';
-    const w = n.size?.x ?? 0, h = n.size?.y ?? 0;
+    const w = fin(n.size?.x), h = fin(n.size?.y);
     const horizontalParent = parent?.stackMode === 'HORIZONTAL';
     // own hug sizing
     const auto = n.stackMode && n.stackMode !== 'NONE';
@@ -175,10 +330,15 @@ export class Converter {
       const grows = flow.some(k => k.stackChildPrimaryGrow > 0), stretches = flow.some(k => k.stackChildAlignSelf === 'STRETCH');
       if (n.stackMode === 'HORIZONTAL') { if (grows) hugW = false; if (stretches) hugH = false; }
       else { if (grows) hugH = false; if (stretches) hugW = false; }
+      // nothing to hug: Figma keeps the frame's size (CSS would collapse it to its padding)
+      if (!flow.length) { hugW = false; hugH = false; }
     }
     if (n.type === 'TEXT') { hugW = n.textAutoResize === 'WIDTH_AND_HEIGHT'; hugH = n.textAutoResize === 'WIDTH_AND_HEIGHT' || n.textAutoResize === 'HEIGHT'; }
-    // pinTextBoxes: size text boxes exactly as Figma measured them (font-independent layout; used by the fidelity test)
-    if (n.type === 'TEXT' && this.pinTextBoxes) { hugW = false; hugH = false; }
+    // exact text sizing: the box Figma measured (font-independent layout); the hug intent is kept as a note
+    if (n.type === 'TEXT' && this.pinTextBoxes && (hugW || hugH)) {
+      css['/* sizing */'] = hugW ? 'hugs its text in Figma (width and height set to the size Figma measured)' : 'height hugs its text in Figma (set to the height Figma measured)';
+      hugW = false; hugH = false;
+    }
     let fillW = false, fillH = false;
     if (inFlow) {
       const grow = n.stackChildPrimaryGrow > 0, stretch = n.stackChildAlignSelf === 'STRETCH';
@@ -193,6 +353,18 @@ export class Converter {
     if (!fillH && !(hugH && !isRoot)) css.height = `${r2(h)}px`;
     if (fillW && !horizontalParent) css.width = 'auto';
     if (isRoot) css.position = 'relative';
+    // min / max width and height (auto-layout constraints)
+    const mn = n.minSize?.value, mx = n.maxSize?.value;
+    if (mn?.x > 0) css['min-width'] = `${r2(mn.x)}px`;
+    if (mn?.y > 0) css['min-height'] = `${r2(mn.y)}px`;
+    if (mx?.x > 0 && Number.isFinite(mx.x) && mx.x < 1e6) css['max-width'] = `${r2(mx.x)}px`;
+    if (mx?.y > 0 && Number.isFinite(mx.y) && mx.y < 1e6) css['max-height'] = `${r2(mx.y)}px`;
+    // a child that fills the cross axis up to a max size: CSS puts a clamped stretched item at the start,
+    // Figma aligns it like the parent's other children -> 100% + max + the parent's alignment
+    if (inFlow && css['align-self'] === 'stretch' && css[horizontalParent ? 'max-height' : 'max-width']) {
+      css['align-self'] = { CENTER: 'center', MAX: 'flex-end' }[parent.stackCounterAlignItems] || 'flex-start';
+      css[horizontalParent ? 'height' : 'width'] = '100%';
+    }
     if (inFlow && parent.stackSpacing < 0 && n._index > 0) css[horizontalParent ? 'margin-left' : 'margin-top'] = `${r2(parent.stackSpacing)}px`;
     if (Object.keys(css).length && css['flex-shrink'] === undefined) delete css['flex-shrink'];
     return css;
@@ -200,7 +372,8 @@ export class Converter {
 
   styleCss(n) {
     const css = {};
-    const w = n.size?.x ?? 0, h = n.size?.y ?? 0;
+    let strokeShadows = [];
+    const w = fin(n.size?.x), h = fin(n.size?.y);
     const cm = this.consumption(n);
     if (n.stackMode && n.stackMode !== 'NONE') {
       if (n.stackMode === 'GRID') css.display = 'grid';
@@ -218,14 +391,28 @@ export class Converter {
       css['align-items'] = ai;
     }
     if (n.type !== 'TEXT') {
-      const bg = this.fill(n, w, h);
+      // with a fill style, the style's paints are the source of truth (the layer's copy can be stale)
+      const st = this.doc.styleRef(n.styleIdForFill);
+      const bg = this.fill(st?.fillPaints?.length ? { ...n, fillPaints: st.fillPaints } : n, w, h);
       if (bg) {
-        const st = this.doc.styleRef(n.styleIdForFill);
         css.background = st && this.isSolidOnly(n) && !bg.startsWith('var(') ? `var(${this.tokens.styleVar(st)}, ${bg})` : bg;
       }
     }
     // strokes
-    const strokes = (n.strokePaints || []).filter(p => p.visible !== false);
+    const strokeStyle = this.doc.styleRef(n.styleIdForStrokeFill);
+    const strokes = ((strokeStyle?.fillPaints?.length ? strokeStyle.fillPaints : n.strokePaints) || []).filter(p => p.visible !== false);
+    // text strokes: -webkit-text-stroke is centered on the outline; an outside stroke is drawn at twice
+    // the width under the fill (paint-order), an inside one at twice the width over it
+    if (n.type === 'TEXT' && strokes.length && n.strokeWeight > 0 && (strokes[0].type === 'SOLID' || strokes[0].type?.startsWith('GRADIENT'))) {
+      // CSS text strokes can't be gradients: use the gradient's first color, and note the gradient
+      const s0 = strokes[0];
+      const c = s0.type === 'SOLID' ? this.paint(s0, w, h) : cssColor(s0.stops?.[0]?.color || { r: 0, g: 0, b: 0, a: 1 }, s0.opacity ?? 1);
+      if (s0.type !== 'SOLID') css['/* text stroke gradient */'] = this.paint(s0, w, h);
+      const align = n.strokeAlign || 'CENTER';
+      css['-webkit-text-stroke'] = `${r2(align === 'CENTER' ? n.strokeWeight : n.strokeWeight * 2)}px ${c}`;
+      if (align === 'OUTSIDE') css['paint-order'] = 'stroke fill';
+      if (align === 'INSIDE') css['/* text stroke */'] = 'inside stroke (approximated: CSS strokes are centered)';
+    }
     if (strokes.length && n.strokeWeight > 0 && !VECTORISH.has(n.type) && n.type !== 'TEXT') {
       let c = this.paint(strokes[0], w, h) || 'currentColor';
       if (c.includes('gradient(')) { css['/* stroke */'] = `gradient stroke: ${c}`; c = cssColor(strokes[0].stops?.[0]?.color || { r: 0, g: 0, b: 0, a: 1 }); }
@@ -233,34 +420,57 @@ export class Converter {
       if (st && !c.startsWith('var(')) c = `var(${this.tokens.styleVar(st)}, ${c})`;
       const style = n.dashPattern?.length ? 'dashed' : 'solid';
       const sw = cm.STROKE_WEIGHT || `${r2(n.strokeWeight)}px`;
-      if (n.borderStrokeWeightsIndependent) {
-        for (const s of ['Top', 'Right', 'Bottom', 'Left']) { const bw = n[`border${s}Weight`]; if (bw) css[`border-${s.toLowerCase()}`] = `${r2(bw)}px ${style} ${c}`; }
+      const sides = ['Top', 'Right', 'Bottom', 'Left'].map(k => n[`border${k}Weight`] ?? 0);
+      if (n.borderStrokeWeightsIndependent && !sides.every(v => v === sides[0])) {
+        // Figma strokes take no layout space (unless "include strokes in layout" is on): per-side
+        // strokes become inset shadows; real borders only when they count in layout or are dashed
+        if (n.strokesIncludedInLayout || style === 'dashed') {
+          for (const s of ['Top', 'Right', 'Bottom', 'Left']) { const bw = n[`border${s}Weight`]; if (bw) css[`border-${s.toLowerCase()}`] = `${r2(bw)}px ${style} ${c}`; }
+        } else {
+          const t = n.borderTopWeight || 0, r = n.borderRightWeight || 0, b = n.borderBottomWeight || 0, l = n.borderLeftWeight || 0;
+          strokeShadows = [t && `inset 0 ${r2(t)}px 0 0 ${c}`, b && `inset 0 -${r2(b)}px 0 0 ${c}`, l && `inset ${r2(l)}px 0 0 0 ${c}`, r && `inset -${r2(r)}px 0 0 0 ${c}`].filter(Boolean);
+        }
       } else {
         // Figma strokes never affect layout -> outline (inside: negative offset) instead of border
-        css.outline = `${sw} ${style} ${c}`;
-        const off = n.strokeAlign === 'OUTSIDE' ? 0 : n.strokeAlign === 'CENTER' ? n.strokeWeight / 2 : n.strokeWeight;
+        const weight = n.borderStrokeWeightsIndependent ? sides[0] : n.strokeWeight;
+        css.outline = `${n.borderStrokeWeightsIndependent ? `${r2(weight)}px` : sw} ${style} ${c}`;
+        const off = n.strokeAlign === 'OUTSIDE' ? 0 : n.strokeAlign === 'CENTER' ? weight / 2 : weight;
         if (off) css['outline-offset'] = `-${r2(off)}px`;
       }
     }
     // radius
+    // radius: Figma clamps to half the shorter side; anything at/over that is a pill
+    const half = Math.min(w, h) / 2;
+    const rad = x => (x >= half && half > 0 ? '9999px' : `${r2(x)}px`);
     if (n.type === 'ELLIPSE') css['border-radius'] = '50%';
     else if (n.rectangleCornerRadiiIndependent) {
       const v = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map(k => n[`rectangle${k}CornerRadius`] ?? 0);
-      if (v.some(Boolean)) css['border-radius'] = v.map(x => `${r2(x)}px`).join(' ');
-    } else if (n.cornerRadius) css['border-radius'] = cm.CORNER_RADIUS || `${r2(n.cornerRadius)}px`;
+      if (v.some(Boolean)) css['border-radius'] = v.map(rad).join(' ');
+    } else if (n.cornerRadius) css['border-radius'] = cm.CORNER_RADIUS && n.cornerRadius < half ? cm.CORNER_RADIUS : rad(n.cornerRadius);
     if (n.opacity != null && n.opacity < 1) css.opacity = cm.OPACITY || r2(n.opacity);
     if (n.blendMode && !['NORMAL', 'PASS_THROUGH'].includes(n.blendMode)) css['mix-blend-mode'] = n.blendMode.toLowerCase().replace(/_/g, '-').replace('linear-burn', 'color-burn').replace('linear-dodge', 'color-dodge');
-    const fx = effectsCss(n.effects, this.tokens);
+    // with an effect style, the style is the source of truth (the layer keeps a copy that can be stale)
     const est = this.doc.styleRef(n.styleIdForEffect);
+    const fx = effectsCss(est?.effects?.length ? est.effects : n.effects, this.tokens);
     if (fx['box-shadow'] && est) fx['box-shadow'] = `var(${this.tokens.styleVar(est)}, ${fx['box-shadow']})`;
     if (n.type === 'TEXT' && fx['box-shadow']) {
       // text layers: drop shadows become text-shadow (no spread / inset in CSS text-shadow)
       const ts = (n.effects || []).filter(e => e.visible !== false && e.type === 'DROP_SHADOW')
         .map(e => `${r2(e.offset?.x || 0)}px ${r2(e.offset?.y || 0)}px ${r2(e.radius || 0)}px ${(e.colorVar && this.tokens.aliasVar(e.colorVar)) || cssColor(e.color)}`);
-      if (ts.length) fx['text-shadow'] = ts.join(', ');
+      if (ts.length) fx['text-shadow'] = ts.reverse().join(', '); // CSS: first shadow on top
       delete fx['box-shadow'];
     }
+    // A layer without a fill casts its shadow from its content's shape, not its box (Figma follows the
+    // children's alpha): CSS box-shadow would draw a rectangle, filter: drop-shadow follows the content
+    const hasFill = (n.fillPaints || []).some(p => p.visible !== false && (p.opacity ?? 1) > 0);
+    if (fx['box-shadow'] && !hasFill && n.type !== 'TEXT') {
+      const drops = (est?.effects?.length ? est.effects : n.effects || []).filter(e => e.visible !== false && e.type === 'DROP_SHADOW')
+        .map(e => `drop-shadow(${r2(e.offset?.x || 0)}px ${r2(e.offset?.y || 0)}px ${r2((e.radius || 0) / 2)}px ${(e.colorVar && this.tokens.aliasVar(e.colorVar)) || cssColor(e.color)})`);
+      delete fx['box-shadow'];
+      if (drops.length) fx.filter = [fx.filter, ...drops.reverse()].filter(Boolean).join(' ');
+    }
     Object.assign(css, fx);
+    if (strokeShadows.length) css['box-shadow'] = [...strokeShadows, css['box-shadow']].filter(Boolean).join(', ');
     if (CONTAINERS.has(n.type) && n.type !== 'SECTION' && n.frameMaskDisabled !== true && n.type !== 'GROUP' && !n.resizeToFit) css.overflow = 'hidden';
     if (n.scrollDirection && n.scrollDirection !== 'NONE') css.overflow = n.scrollDirection === 'VERTICAL' ? 'hidden auto' : n.scrollDirection === 'HORIZONTAL' ? 'auto hidden' : 'auto';
     if (n.type === 'TEXT') Object.assign(css, this.textCss(n, cm));
@@ -281,12 +491,18 @@ export class Converter {
     const key = `${f.family}|${f.style}`;
     if (!this.fonts.has(key)) this.fonts.set(key, { family: f.family, style: f.style, weight: fontWeight(f.style), italic: /italic/i.test(f.style || ''), postscript: f.postscript || undefined });
     const css = typographyCss(n);
+    if (!css['text-decoration']) {
+      const deco = this.doc.styleRef(n.styleIdForText)?.textDecoration;
+      if (deco && deco !== 'NONE') css['text-decoration'] = deco === 'STRIKETHROUGH' ? 'line-through' : 'underline';
+      else if (!n._run) { const d = decorationOf(n, null); if (d) css['text-decoration'] = d; }
+    }
     if (cm.FONT_SIZE) css['font-size'] = cm.FONT_SIZE;
     if (cm.LINE_HEIGHT) css['line-height'] = cm.LINE_HEIGHT;
     if (cm.LETTER_SPACING) css['letter-spacing'] = cm.LETTER_SPACING;
     const align = n.textAlignHorizontal;
     if (align && align !== 'LEFT') css['text-align'] = align === 'JUSTIFIED' ? 'justify' : align.toLowerCase();
-    if (n.textAutoResize === 'WIDTH_AND_HEIGHT') css['white-space'] = 'nowrap';
+    // auto-width text never wraps but keeps its line breaks ('nowrap' would turn them into spaces)
+    if (n.textAutoResize === 'WIDTH_AND_HEIGHT') css['white-space'] = 'pre';
     else css['white-space'] = 'pre-wrap';
     if (n.textTruncation === 'ENDING') {
       if (n.maxLines > 1) Object.assign(css, { display: '-webkit-box', '-webkit-line-clamp': n.maxLines, '-webkit-box-orient': 'vertical', overflow: 'hidden' });
@@ -296,16 +512,49 @@ export class Converter {
       Object.assign(css, { display: 'flex', 'flex-direction': 'column', 'justify-content': n.textAlignVertical === 'CENTER' ? 'center' : 'flex-end' });
     }
     if (n.paragraphSpacing) css['/* paragraph-spacing */'] = `${r2(n.paragraphSpacing)}px between paragraphs`;
-    const fills = (n.fillPaints || []).filter(p => p.visible !== false);
     const st = this.doc.styleRef(n.styleIdForFill);
+    const fills = ((st?.fillPaints?.length ? st.fillPaints : n.fillPaints) || []).filter(p => p.visible !== false);
     if (fills.length === 1 && fills[0].type === 'SOLID') {
       const c = this.paint(fills[0], n.size?.x, n.size?.y);
       css.color = st && !c.startsWith('var(') ? `var(${this.tokens.styleVar(st)}, ${c})` : c;
     } else if (fills.length) {
       css.background = fills.map(p => this.paint(p, n.size?.x || 1, n.size?.y || 1)).filter(Boolean).reverse().join(', ');
       css['-webkit-background-clip'] = 'text'; css['background-clip'] = 'text'; css.color = 'transparent';
+    } else if (!n._run) css.color = 'transparent'; // no fill in Figma (e.g. outline-only text): not black
+    // underline / strikethrough exactly where Figma drew it: offset below the baseline and thickness
+    if (/underline|line-through/.test(css['text-decoration'] || '')) {
+      const m = decorationMetrics(n, n._run ? n._runStyleID : null);
+      if (m) {
+        if (m.underline && css['text-underline-offset'] === undefined) css['text-underline-offset'] = `${r2(m.offset)}px`;
+        if (css['text-decoration-thickness'] === undefined) css['text-decoration-thickness'] = `${r2(m.thickness)}px`;
+        css['text-decoration-skip-ink'] = 'none'; // Figma draws decorations through descenders
+      }
     }
     return css;
+  }
+
+  /** A style-override entry with the text / fill style it references resolved into plain fields. */
+  runStyle(o) {
+    const ts = this.doc.styleRef(o.styleIdForText), fs = this.doc.styleRef(o.styleIdForFill);
+    const out = {};
+    if (ts) for (const k of ['fontName', 'fontSize', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration', 'fontVariations', 'textUnderlineOffset', 'textDecorationThickness']) if (ts[k] !== undefined) out[k] = ts[k];
+    if (fs?.fillPaints) out.fillPaints = fs.fillPaints;
+    Object.assign(out, o);
+    delete out.styleID;
+    return { fields: out, textStyle: ts };
+  }
+
+  /** When one style override covers the whole text (e.g. a Link's underline), it is the node's style. */
+  wholeTextStyle(n) {
+    const td = n.textData, ids = td?.characterStyleIDs;
+    if (!ids?.length || !td.styleOverrideTable?.length) return n;
+    const len = [...(td.characters || '')].length;
+    const sid = ids[0];
+    if (!sid || ids.length < len || ids.some(x => x !== sid)) return n;
+    const o = td.styleOverrideTable.find(e => e.styleID === sid);
+    if (!o) return n;
+    const { fields, textStyle } = this.runStyle(o);
+    return { ...n, ...fields, _textStyle: textStyle || undefined };
   }
 
   textRuns(n) {
@@ -320,11 +569,17 @@ export class Converter {
     return runs.map(r => {
       const o = table.get(r.sid);
       if (!o) return { text: r.text };
-      const merged = { ...n, ...o, textAutoResize: 'HEIGHT', textAlignVertical: 'TOP', textTruncation: undefined };
+      // an override entry may only reference a text style / fill style: resolve those
+      const { fields, textStyle: ts } = this.runStyle(o);
+      const merged = { ...n, ...fields, textAutoResize: 'HEIGHT', textAlignVertical: 'TOP', textTruncation: undefined, _run: true };
       const css = this.textCss(merged);
+      const deco = decorationOf(n, r.sid);
+      if (deco && !css['text-decoration']) css['text-decoration'] = deco;
       const diff = {};
       for (const [k, v] of Object.entries(css)) if (base[k] !== v && !k.startsWith('/*') && k !== 'white-space' && k !== 'display') diff[k] = v;
+      if (!deco && base['text-decoration'] && !css['text-decoration'] && !o.textDecoration) diff['text-decoration'] = 'none';
       if (o.hyperlink?.url) diff['/* link */'] = o.hyperlink.url;
+      if (ts) diff['/* text style */'] = ts.name;
       return { text: r.text, css: diff };
     });
   }
@@ -357,20 +612,85 @@ export class Converter {
     return fills.length === 1 && fills[0].type === 'IMAGE' && fills[0].image?.hash ? fills[0] : null;
   }
 
+  /**
+   * An instance's own properties. The instance layer stores copies of its component's properties;
+   * when the instance was swapped to another component/variant (override or instance-swap property),
+   * those copies are stale and the new component's values apply, unless an override set them.
+   */
+  instanceNode(raw, n, sym) {
+    if (!sym || n.type !== 'INSTANCE') return n;
+    const swapped = gid(raw.symbolData?.symbolID) !== idOf(sym);
+    let out = n;
+    for (const k of INSTANCE_SELF) {
+      // An instance layer carries its own copy of every property (a missing field means the default,
+      // e.g. no padding). Only after a swap are the fields no override set stale copies of the old component.
+      if (!swapped || n._overridden?.has(k)) continue;
+      if (out === n) out = { ...n };
+      if (sym[k] === undefined) delete out[k]; else out[k] = sym[k];
+    }
+    return out;
+  }
+
+  /** Main solid color of an icon / vector (most-used visible fill or stroke among its layers). */
+  iconColor(raw, ctx) {
+    const counts = new Map();
+    let budget = 400;
+    const visit = (r, c) => {
+      if (budget-- <= 0) return;
+      let n = this.applyContext(r, c);
+      if (n.visible === false || (n.opacity ?? 1) === 0) return;
+      let kids = this.doc.children(r), cc = c;
+      if (n.type === 'INSTANCE') {
+        const sym = this.doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID));
+        if (sym) { n = this.instanceNode(r, n, sym); cc = this.enterInstance(r, n, sym, c).childCtx; kids = this.doc.children(sym); }
+      }
+      const leaf = VECTORISH.has(n.type) || ['ELLIPSE', 'RECTANGLE', 'TEXT'].includes(n.type);
+      if (leaf) for (const p of [...(n.fillPaints || []), ...(n.strokeWeight > 0 ? n.strokePaints || [] : [])]) {
+        if (p.visible === false || p.type !== 'SOLID' || (p.opacity ?? 1) === 0) continue;
+        const col = (p.colorVar && this.tokens.aliasVar(p.colorVar)) || cssColor(p.color, p.opacity ?? 1);
+        counts.set(col, (counts.get(col) || 0) + 1);
+      }
+      if (n.type !== 'BOOLEAN_OPERATION') for (const k of kids) visit(k, cc);
+    };
+    visit(raw, ctx);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  }
+
   /** Context for descending into an instance's component children. */
   enterInstance(raw, n, sym, ctx) {
     const set = this.doc.componentSet(sym);
     const props = new Map(ctx.props);
-    const defs = (set || sym).componentPropDefs || [];
-    for (const d of defs) if (d.type !== 'VARIANT' && d.initialValue && !props.has(gid(d.id))) props.set(gid(d.id), d.initialValue);
+    // Property definitions live on the component set (or a standalone component). Each variant
+    // re-declares them under its own ids ({ id, parentPropDefId }), and the layers inside a variant
+    // reference those variant-local ids, while instances assign values by the set-level id.
+    const setDefs = new Map(((set || sym).componentPropDefs || []).map(d => [gid(d.id), d]));
+    // variant-local id <-> set-level id; assignments may use either
+    const twin = new Map();
+    for (const d of sym.componentPropDefs || []) if (d.parentPropDefId) { twin.set(gid(d.id), gid(d.parentPropDefId)); twin.set(gid(d.parentPropDefId), gid(d.id)); }
+    // definition (name, type, default) for an id, whichever side of the twin pair holds it
+    const defOf = id => {
+      const own = setDefs.get(id) || (sym.componentPropDefs || []).find(d => gid(d.id) === id);
+      const other = twin.has(id) ? setDefs.get(twin.get(id)) || (sym.componentPropDefs || []).find(d => gid(d.id) === twin.get(id)) : null;
+      return { name: own?.name || other?.name, type: own?.type || other?.type, value: this.doc.propValue(own) || this.doc.propValue(other) };
+    };
+    const explicit = new Set(ctx.explicit || []);
+    const put = (id, v, isExplicit) => {
+      for (const k of twin.has(id) ? [id, twin.get(id)] : [id]) { props.set(k, v); if (isExplicit) explicit.add(k); else explicit.delete(k); }
+    };
+    const ids = new Set([...setDefs.keys(), ...(sym.componentPropDefs || []).map(d => gid(d.id))]);
+    for (const id of ids) { const d = defOf(id); if (d.type !== 'VARIANT' && d.value) put(id, d.value, false); }
     const assigned = {};
     for (const a of n.componentPropAssignments || []) {
-      props.set(gid(a.defID), a.value);
-      const def = defs.find(d => gid(d.id) === gid(a.defID));
-      if (def) assigned[def.name.replace(/#.*$/, '')] = a.value?.textValue?.characters ?? a.value?.boolValue ?? (a.value?.guidValue ? this.doc.node(gid(a.value.guidValue))?.name : undefined);
+      const v = this.doc.propValue(a);
+      if (!v) continue;
+      const id = gid(a.defID);
+      put(id, v, true);
+      const name = defOf(id).name;
+      if (name) assigned[name.replace(/#.*$/, '')] = v.textValue?.characters ?? v.boolValue ?? (v.guidValue ? this.doc.componentName(this.doc.node(gid(v.guidValue)) || {}) || gid(v.guidValue) : undefined);
     }
-    const instKey = raw.overrideKey && raw.overrideKey.sessionID !== NULL_GUID ? gid(raw.overrideKey) : idOf(raw);
-    const childCtx = { levels: [...ctx.levels.map(l => ({ map: l.map, prefix: [...l.prefix, instKey] })), { map: this.overrideMap(n), prefix: [] }], props, idPrefix: ctx.idPrefix ? `${ctx.idPrefix};${idOf(raw)}` : `I${idOf(raw)}` };
+    const instKey = keyOf(raw);
+    // ids follow Figma's instance paths: I<instance id>;<override key>;…
+    const childCtx = { levels: [...ctx.levels.map(l => ({ map: l.map, prefix: [...l.prefix, instKey] })), { map: this.overrideMap(n), prefix: [] }], props, explicit, idPrefix: ctx.idPrefix ? `${ctx.idPrefix};${instKey}` : `I${idOf(raw)}` };
     return { props, assigned, childCtx };
   }
 
@@ -385,15 +705,15 @@ export class Converter {
       const n = this.applyContext(r, c);
       if (n.visible === false && !isRoot) return null;
       const guid = { sessionID: 999999990, localID: ++Converter.seq };
-      const copy = { ...n, guid, visible: true, parentIndex: { guid: parentGuid || guid, position: String(idx).padStart(6, '0') }, _fid: c.idPrefix ? `${c.idPrefix};${idOf(r)}` : idOf(r) };
+      const copy = { ...n, guid, visible: true, parentIndex: { guid: parentGuid || guid, position: String(idx).padStart(6, '0') }, _fid: c.idPrefix ? `${c.idPrefix};${keyOf(r)}` : idOf(r) };
       let kids = this.doc.children(r), cc = c;
       if (n.type === 'INSTANCE') {
         const sym = this.doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID));
         if (sym) {
           cc = this.enterInstance(r, n, sym, c).childCtx;
           kids = this.doc.children(sym);
+          Object.assign(copy, this.instanceNode(r, n, sym), { guid, visible: true, parentIndex: copy.parentIndex, _fid: copy._fid });
           copy.type = 'FRAME';
-          for (const k of ['fillPaints', 'strokePaints', 'effects', 'cornerRadius', 'frameMaskDisabled', 'strokeWeight', 'strokeAlign']) if (copy[k] === undefined && sym[k] !== undefined) copy[k] = sym[k];
           delete copy.symbolData; delete copy.derivedSymbolData;
         }
       }
@@ -410,15 +730,19 @@ export class Converter {
   // ---- tree
   build(raw, parent = null, ctx = { levels: [], props: new Map() }, isRoot = true, index = 0) {
     if (raw.phase === 'REMOVED') return null;
-    const n0 = this.applyContext(raw, ctx);
+    let n0 = this.applyContext(raw, ctx);
     if (n0.visible === false) { this.stats.hidden++; return null; }
+    const symForBox = n0.type === 'INSTANCE' ? this.doc.node(gid(n0.overriddenSymbolID || n0.symbolData?.symbolID)) : null;
+    n0 = this.instanceNode(raw, n0, symForBox);
+    if (n0.type === 'TEXT') n0 = this.wholeTextStyle(n0);
     const n = index ? { ...n0, _index: index } : n0;
     this.stats.nodes++;
-    const spec = { id: ctx.idPrefix ? `${ctx.idPrefix};${idOf(raw)}` : idOf(raw), name: n.name, type: n.type };
-    const symForBox = n.type === 'INSTANCE' ? this.doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID)) : null;
+    const spec = { id: ctx.idPrefix ? `${ctx.idPrefix};${keyOf(raw)}` : idOf(raw), name: n.name, type: n.type };
+    // where Figma placed this layer in its parent (its rotated bounding box), for exact flow positions
+    Object.defineProperty(spec, '_fig', { value: figBox(n), enumerable: false });
     spec.box = this.boxCss(n, parent, isRoot, this.doc.children(symForBox || raw));
     spec.style = this.styleCss(n);
-    const st = this.doc.styleRef(n.styleIdForText);
+    const st = n._textStyle || this.doc.styleRef(n.styleIdForText);
     if (n.type === 'TEXT') {
       this.stats.text++;
       spec.text = n.textData?.characters ?? '';
@@ -431,6 +755,12 @@ export class Converter {
     if (n.scrollBehavior === 'FIXED_WHEN_CHILD_OF_SCROLLING_FRAME') spec.scroll = 'fixed';
     else if (n.scrollBehavior === 'STICKY_SCROLLS') spec.scroll = 'sticky';
     if (ix) { spec.interactions = ix; this.interactions.push({ node: spec, from: n, list: ix }); }
+    // explicit variable modes (a frame set to Dark, …) -> data-<collection>="<mode>" (see tokens.css)
+    for (const e of n.variableModeBySetMap?.entries || []) {
+      const set = this.doc.variableSet(e.variableSetID);
+      const mode = set?.variableSetModes?.find(m => gid(m.id) === gid(e.variableModeID));
+      if (set && mode) (spec.modes ||= {})[slug(set.name) || 'mode'] = slug(mode.name);
+    }
     if (n.horizontalConstraint || n.verticalConstraint) spec.constraints = { h: n.horizontalConstraint || 'MIN', v: n.verticalConstraint || 'MIN' };
     if (n.exportSettings?.length) spec.exportSettings = n.exportSettings.map(e => `${e.imageType}${e.constraint?.value && e.constraint.value !== 1 ? '@' + e.constraint.value + 'x' : ''}`);
 
@@ -451,7 +781,7 @@ export class Converter {
         this.components.get(key).uses++;
         kids = this.doc.children(sym);
         childCtx = cc;
-        layoutParent = { ...sym, ...n, stackMode: n.stackMode ?? sym.stackMode, stackSpacing: n.stackSpacing ?? sym.stackSpacing };
+        layoutParent = n;
       } else spec.component = { name: '(missing component)', id: gid(n.symbolData?.symbolID) };
     }
     // leaf assets
@@ -459,9 +789,25 @@ export class Converter {
     if (VECTORISH.has(n.type) || (!isRoot && this.isIcon(n))) {
       this.stats.vectors++;
       const label = spec.component?.name && !AUTO_NAME.test(spec.component.name) ? spec.component.name : (AUTO_NAME.test(n.name) ? n.type.toLowerCase() : n.name);
-      const pureInstance = n.type === 'INSTANCE' && !n.symbolData?.symbolOverrides?.length && !ctx.levels.length;
-      spec.asset = this.assets.svg(n, pureInstance ? `sym:${spec.component.id}:${r2(n.size.x)}x${r2(n.size.y)}` : `node:${spec.id}:${ctx.levels.length}`, label, { raw, ctx, conv: this });
+      const pureInstance = n.type === 'INSTANCE' && !n.symbolData?.symbolOverrides?.length && !n.componentPropAssignments?.length && !ctx.levels.length && !ctx.props?.size;
+      // Rotated/flipped icons and lines: bake the rotation into the SVG and size the <img> to the
+      // rotated bounding box, which is what the layer occupies in Figma's layout (CSS transforms don't
+      // take part in layout, so a vertical divider would otherwise push its siblings).
+      const bake = !isRoot && rotatedBox(n);
+      if (bake) {
+        delete spec.box.transform; delete spec.box['transform-origin'];
+        if (spec.box.position === 'absolute') { spec.box.left = `${r2(bake.x)}px`; spec.box.top = `${r2(bake.y)}px`; }
+        for (const [dim, k, m1, m2] of [['w', 'width', 'margin-left', 'margin-right'], ['h', 'height', 'margin-top', 'margin-bottom']]) {
+          spec.box[k] = `${r2(bake[dim] + 2 * bake.pad[dim])}px`;
+          if (bake.pad[dim]) { spec.box[m1] = `-${r2(bake.pad[dim])}px`; spec.box[m2] = `-${r2(bake.pad[dim])}px`; }
+        }
+      }
+      spec.asset = this.assets.svg(n, pureInstance && !bake ? `sym:${spec.component.id}:${r2(n.size.x)}x${r2(n.size.y)}` : `node:${spec.id}:${ctx.levels.length}`, label, { raw, ctx, conv: this, bake: bake || undefined });
       spec.assetKind = 'svg';
+      // the SVG draws the layer's own fills/strokes/effects: on the <img> they would paint a box behind it
+      for (const k of Object.keys(spec.style)) if (/^(background|outline|outline-offset|border.*|box-shadow|color)$/.test(k)) delete spec.style[k];
+      const ic = this.iconColor(raw, ctx);
+      if (ic) spec.iconColor = ic;
       return spec;
     }
     if (hasMask && !isRoot) {
@@ -471,9 +817,15 @@ export class Converter {
       return spec;
     }
     const img = n.type !== 'TEXT' && !isRoot && this.singleImage(n, kids);
-    if (img) { spec.image = { src: spec.style.background?.match(/url\(([^)]+)\)/)?.[1], fit: { FILL: 'cover', FIT: 'contain', TILE: 'none', STRETCH: 'fill' }[img.imageScaleMode] || 'cover', alt: img.altText || undefined }; delete spec.style.background; }
+    // a cropped image stays a background (exact size/position); others become <img> with object-fit
+    if (img && !imageCrop(img, n.size?.x, n.size?.y)) { spec.image = { src: spec.style.background?.match(/url\(([^)]+)\)/)?.[1], fit: { FILL: 'cover', FIT: 'contain', TILE: 'none', STRETCH: 'fill' }[img.imageScaleMode] || 'cover', alt: img.altText || undefined }; delete spec.style.background; }
     const children = [];
-    kids.forEach((k, i) => { const c = this.build(k, layoutParent, childCtx, false, i); if (c) children.push(c); });
+    let flow = 0; // position among rendered in-flow siblings (negative gaps become margins on all but the first)
+    for (const k of kids) {
+      const c = this.build(k, layoutParent, childCtx, false, flow);
+      if (c) { children.push(c); if (c.box?.position !== 'absolute') flow++; }
+    }
+    alignToFigma(layoutParent, children);
     if (children.length) spec.children = children;
     return spec;
   }

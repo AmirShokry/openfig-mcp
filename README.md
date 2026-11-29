@@ -5,7 +5,10 @@ at a downloaded `.fig` file and your coding agent (GitHub Copilot, Claude, Curso
 screens, pull any frame as HTML + CSS, see it as an image, and get the design tokens, components,
 hover/press states, animations, prototype links, icons (SVG), images and fonts.
 
-Built on [OpenFig](https://github.com/OpenFig-org)'s `.fig` parser ([openfig-core](https://github.com/OpenFig-org/openfig-core)) and SVG renderer.
+Built on [OpenFig](https://github.com/OpenFig-org)'s `.fig` parser ([openfig-core](https://github.com/OpenFig-org/openfig-core)).
+Images and SVGs are drawn from the geometry Figma itself stored in the file: glyph outlines for text
+(so renders show the real typeface without the font installed), precomputed vector and stroke
+outlines, and the override-resolved component tree.
 
 ## Quick start — VS Code + GitHub Copilot
 
@@ -63,26 +66,28 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | `list_fig_files` | `.fig` files in the workspace |
 | `list_frames` | pages → sections → screens / frames / component sets, with ids, sizes, prototype start points |
 | `get_frame` | **the main tool.** Summary (fonts, components + variants, tokens, `:hover`/`:active` states, auto-playing animations, navigation & modals) **plus** an HTML + CSS reproduction. Writes an export folder (below) |
-| `render_frame` | PNG image of any frame/node so the model can *see* it |
+| `render_frame` | optional PNG of any frame/node for a quick visual overview (not needed to implement: `get_frame` has the exact values) |
 | `get_design_tokens` | color / text / effect styles **and Figma Variables (all modes, e.g. light/dark)** as CSS custom properties + typography classes, or JSON |
 | `list_components` | components & variant sets with their properties (`State=Hover`, `Size=lg`…) and usage counts |
 | `get_component` | every variant, the CSS diff between interactive states, HTML/CSS of the set |
 | `search_nodes` | find layers by name or text ("Sign in", "price") |
 | `get_prototype_flows` | flows and every click/hover/timer link between screens, overlays (modals), URLs |
 | `export_svg` | any icon / logo / vector as SVG |
+| `check_fonts` | the fonts a frame or file needs, the file found for each, and which are missing |
+| `verify_implementation` | **checks the agent's result against the design**: opens the running page (URL or .html), compares every element tagged `data-figma-id="<id>"` with Figma's stored position and size, checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
 
 Plus an MCP prompt **`implement_frame`** (in VS Code: `/mcp.openfig.implement_frame`).
 
 ### What `get_frame` writes
 
 ```
-figma-export/<frame>-<id>/
+<OS temp>/openfig-mcp/<file>/<frame>-<id>/      (or the outDir you pass; nothing is written into your workspace by default)
   DESIGN.md      summary: fonts, components, states, animations, links, modals
   index.html     HTML reproduction (flex where Figma used auto-layout, absolute elsewhere)
   styles.css     one class per unique style + :hover / :active rules from variant interactions
   tokens.css     CSS variables for the tokens this frame uses (styles + variables, per mode)
   spec.json      full tree: box, style, text runs, constraints, component/variant info, interactions
-  preview.png    rendering of the frame
+  preview.png    rendering of the frame (visual overview only)
   assets/        SVG icons & vectors, images (png/jpg/gif/webp), masked groups as PNG
 ```
 
@@ -142,30 +147,55 @@ Everything Figma's prototype model can express is extracted, and turned into CSS
 Hover and press states become CSS rules. Click toggles, key handlers, variables and conditionals are
 described precisely (trigger, effect, timing) for the agent to implement in the app's framework.
 
+## How the agent works with it
+
+The server tells the agent (and the `implement_frame` prompt spells out) this workflow:
+
+1. **Build from the data, not from the picture or the HTML.** `get_frame`'s summary and `spec.json` hold the
+   exact values from the file: every layer's box, auto-layout, padding, gap, colors, typography, text and
+   component properties. The HTML reproduction matches Figma's layout and serves as a reference; a few
+   Figma features have no exact CSS equivalent (angular/diamond gradients, gradient strokes, background
+   blur, some blend modes) and are approximated there.
+2. **Tag the elements** it builds with the Figma ids: `data-figma-id="<id>"` (the `data-id` values in the
+   export).
+3. **Verify at the end** with `verify_implementation`: the tool opens the running page, compares every
+   tagged element with Figma's stored geometry (default tolerance 0.5 px), checks the text and compares
+   pixels with the design, then lists what is off. The agent fixes those items from the data and verifies
+   again until it matches.
+4. **Mentions missing fonts** at the end (they fall back to system fonts in the meantime).
+
+Verification needs Edge or Chrome installed (or `CHROME_PATH`).
+
 ## Fidelity
 
-`npm run fidelity -- <file.fig>` lays every generated `index.html` out in a real browser and compares
-each element's box with the layout **Figma stored in the file**, checks every text string and asset,
-and computes SSIM against the rendered preview. Results on the 33 non-empty screens of a 134 MB
-community file (8 interactive UI designs, 23k layers; 4,797 elements compared):
+`npm run fidelity -- <file.fig>` opens every generated `index.html` in a real browser and compares each
+element's box with the position and size **Figma stored in the file** for that layer (layers inside
+rotated or skewed groups are compared in their unrotated coordinates, as Figma stores them). It also
+checks every text string and asset reference.
 
-| Metric | Fonts as-is | Text boxes at Figma's size (`--pin-text`) |
-|---|---|---|
-| Elements within 8 px of Figma's position & size | 93.2 % (median screen 97.8 %) | **99.5 %** (median screen 100 %) |
-| Elements within 2 px | 87.9 % | 99.5 % |
-| Text strings present | 100 % | 100 % |
-| Broken asset references (2,337 images / SVGs) | 0 | 0 |
+Results on two community files: *8 Interactive UI Designs* (38 screens, 5,802 elements) and Figma's
+*Simple Design System* (8 frames, 453 elements, with variables, modes and component properties):
 
-**Why not 100 %?** The design uses fonts the test browser doesn't have (*Satoshi*, *Clash Display*,
-*Zen Dots*). The fallback font has different glyph widths and line heights, so every text box that
-hugs its content gets a different size, and that shifts its containers and siblings in auto-layout.
-Pin the text boxes to the sizes Figma measured (`--pin-text`) and that whole category disappears:
-99.5 % of elements land within 2 px. The remaining 0.5 % are a handful of rotated/skewed mockup layers
-and masked decorative groups. With the design's real fonts installed in your app, you get the
-right-hand column.
+| Export | Elements within **0.1 px** of Figma | within 2 px | Text present | Broken assets |
+|---|---|---|---|---|
+| default (`textSizing: "exact"`) | **100 %** (6,255 / 6,255) | 100 % | 100 % | 0 |
+| `textSizing: "fluid"`, with the designs' fonts installed | 71 % / 81 % | 98.5 % / 91 % (*Whyte* missing) | 100 % | 0 |
 
-The metric is strict: an element counts as wrong if *any* of x, y, width or height is off, and one
-mis-sized parent marks all its descendants as wrong too. See `examples/fidelity-report.md`.
+### Text sizing
+
+Text that "hugs" its content in Figma gets its size from the font. Browsers measure text slightly
+differently from Figma (kerning, rounding), and very differently when the design's font isn't installed,
+so CSS that lets the browser size such text can't match Figma exactly, and the difference moves
+everything next to it in auto layout.
+
+- **`exact`** (default): every text box gets the width and height Figma measured, so the exported layout
+  matches the file to 0.1 px. Text that hugs its content in Figma is marked in the CSS
+  (`/* sizing: hugs its text in Figma … */`), so an agent knows to let it size to its content in the real
+  implementation.
+- **`fluid`**: hug-sized text is left to the browser, like hand-written CSS would. Exact only with the
+  same fonts and text rendering as Figma. `get_frame` takes `textSizing`, the CLI takes `--fluid-text`.
+
+Per-element reports (with every deviation listed) are written to the `--out` folder.
 
 ## CLI
 
@@ -198,28 +228,51 @@ fig.tokens().css;
 | Option | |
 |---|---|
 | `--max-chars <n>` / `OPENFIG_MCP_MAX_CHARS=<n>` | character budget for one tool response (default `40000`; `120k` style values work). See [Response size](#response-size) |
-| `OPENFIG_MCP_FONT_DIRS=dir1;dir2` | optional extra local font folders used for preview renders (`render_frame`, `preview.png`). Otherwise installed system fonts are used, with a common UI font as fallback |
+| `OPENFIG_MCP_EXPORT_DIR=<dir>` | root folder for `get_frame` exports when no `outDir` is given (default: `<OS temp>/openfig-mcp`) |
+| `OPENFIG_MCP_FONT_DIRS=dir1;dir2` | extra folders searched for the design's font files (after `fonts/` next to the .fig and in the workspace). See [Fonts](#fonts) |
 
 ## Fonts
 
-openfig-mcp never downloads or bundles fonts. Providing them is the project's job. Every `get_frame` /
-`render_frame` response lists the fonts the design needs (family, weights, styles) with a warning, and
-says which ones aren't installed on the machine. Generated CSS uses `font-family: 'Family', sans-serif`.
+**Renders and SVG exports don't need fonts.** A `.fig` file stores the outline of every glyph Figma laid
+out, so `render_frame`, `preview.png`, `export_svg` and the SVG assets draw text exactly as Figma did:
+the real typeface, weights, kerning and line breaks, with no font installed.
+
+**The HTML export uses the design's fonts when it can find them.** For every font a frame uses (family
+and style, as Figma names them), openfig-mcp looks for the file, in this order:
+
+1. a `fonts/` folder next to the `.fig` file (e.g. `design.fig` + `fonts/`)
+2. `fonts/` in the workspace folders
+3. `OPENFIG_MCP_FONT_DIRS`
+4. the fonts installed on the machine
+
+Fonts are matched by their PostScript name, family, style, weight and italic flag (variable fonts by
+their weight range). Found fonts are copied to the export's `assets/fonts/` and declared in
+`fonts.css` with `@font-face`, so `index.html` renders in the real typefaces.
+
+**Missing fonts never block the work.** The CSS falls back to a system font of the same kind
+(`'Clash Display', sans-serif`, `'Crimson Text', serif`, `'Roboto Mono', monospace`), and layout stays
+exact because text boxes use Figma's measured sizes. The response lists the missing fonts, and the agent
+is told to keep going and mention them to you when it finishes, with where to put the files. Add them to
+`fonts/` and the next export includes them. `check_fonts` lists what a frame or the whole file needs and
+what was found.
+
+openfig-mcp never downloads fonts: they are licensed separately.
 
 ## Limitations
 
 - `.fig` is Figma's private format. openfig follows it closely, but a new Figma release can add fields
   before the parser knows them. Everything unknown is passed through to `spec.json` as-is.
-- `render_frame` / `preview.png` come from openfig's renderer, not Figma: good for layout and color,
-  but text uses installed fonts (or a fallback), and complex blend modes and some effects (noise, glass,
-  progressive blur) are approximate.
+- Renders use Figma's stored geometry, so shapes, icons and text match Figma. Approximated: angular
+  and diamond gradients, background blur, noise/glass/progressive-blur effects, image filters
+  (exposure, contrast…). Text whose content changed without Figma re-laying it out (rare) falls back
+  to installed fonts.
 - Components from **unpublished external libraries** only exist in the file as the copies Figma
   embeds (that is usually all that is needed).
 - Smart-animate transitions are described (from/to state, duration, easing). The generated CSS
   covers hover/press states. Click toggles, carousels and page transitions are listed for the agent
   to implement in JS.
-- Figma Variables support follows the file schema and is covered by tests with synthetic data. The
-  sample community file uses styles, not variables.
+- Figma Variables (aliases, collections, modes, per-frame mode overrides) are resolved in renders and
+  exported as CSS custom properties with one block per mode.
 
 ## Development
 
@@ -227,6 +280,7 @@ says which ones aren't installed on the machine. Generated CSS uses `font-family
 npm install
 npm test                                   # unit + end-to-end MCP tests (FIG_SAMPLE=/path/to.fig for the big ones)
 npm run fidelity -- design.fig [frameId…]  # browser-based fidelity report (needs Edge/Chrome or CHROME_PATH)
+npm run compare-figma -- design.fig figma-exports/  # compare renders + HTML with PNGs exported from Figma (1x, named like the frames)
 ```
 
 MIT. Figma is a trademark of Figma, Inc. This project is not affiliated with Figma.

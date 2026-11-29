@@ -1,5 +1,6 @@
 // Design tokens: Figma styles (fill/text/effect/grid) and Figma Variables (collections + modes).
 import { cssColor, gid, idOf, r2, slug, fontWeight } from './util.mjs';
+import { genericFamily } from './fonts.mjs';
 
 const STYLE_PREFIX = { FILL: 'color', TEXT: 'text', EFFECT: 'shadow', GRID: 'grid' };
 
@@ -15,7 +16,7 @@ export function variableTokenName(doc, v) {
 /** Plain-value CSS for a text style / text node font properties (no color). */
 export function typographyCss(n) {
   const f = n.fontName || {};
-  const css = { 'font-family': `'${f.family}', sans-serif`, 'font-weight': fontWeight(f.style) };
+  const css = { 'font-family': `'${f.family}', ${genericFamily(f.family)}`, 'font-weight': fontWeight(f.style) };
   if (/italic/i.test(f.style || '')) css['font-style'] = 'italic';
   if (n.fontSize) css['font-size'] = `${r2(n.fontSize)}px`;
   const lh = n.lineHeight;
@@ -31,10 +32,18 @@ export function typographyCss(n) {
     }
     else if (lh.units === 'RAW') css['line-height'] = r2(lh.value);
   }
+  // Figma "vertical trim" (cap height to baseline) -> CSS text-box trimming
+  if (n.leadingTrim === 'CAP_HEIGHT') css['text-box'] = 'trim-both cap alphabetic';
   const ls = n.letterSpacing;
   if (ls?.value) css['letter-spacing'] = ls.units === 'PERCENT' ? `${r2(ls.value / 100)}em` : `${r2(ls.value)}px`;
   if (n.textCase && n.textCase !== 'ORIGINAL') css['text-transform'] = { UPPER: 'uppercase', LOWER: 'lowercase', TITLE: 'capitalize' }[n.textCase] || undefined;
-  if (n.textDecoration && n.textDecoration !== 'NONE') css['text-decoration'] = n.textDecoration === 'STRIKETHROUGH' ? 'line-through' : 'underline';
+  if (n.textDecoration && n.textDecoration !== 'NONE') {
+    css['text-decoration'] = n.textDecoration === 'STRIKETHROUGH' ? 'line-through' : 'underline';
+    const len = v => (typeof v === 'number' ? `${r2(v)}px` : v?.units === 'PERCENT' ? `${r2(v.value)}%` : v?.value !== undefined && v?.units !== 'AUTO' ? `${r2(v.value)}px` : null);
+    const off = len(n.textUnderlineOffset), th = len(n.textDecorationThickness);
+    if (off && n.textDecoration === 'UNDERLINE') css['text-underline-offset'] = off;
+    if (th) css['text-decoration-thickness'] = th;
+  }
   return css;
 }
 
@@ -92,7 +101,20 @@ export class TokenRegistry {
       } else other.push({ name, figmaName: st.name, type: st.styleType });
     }
     // Variables
-    const vars = onlyUsed ? [...this.usedVars.values()] : doc.variables;
+    let vars = onlyUsed ? [...this.usedVars.values()] : doc.variables;
+    // include every variable an alias points to (in any mode), so no var() is left undefined
+    const seen = new Set(vars.map(idOf)), queue = [...vars];
+    while (queue.length) {
+      const v = queue.pop();
+      for (const e of v.variableDataValues?.entries || []) {
+        const t = e.variableData?.value?.alias && doc.variable(e.variableData.value.alias);
+        if (t && !seen.has(idOf(t))) { seen.add(idOf(t)); vars.push(t); queue.push(t); }
+      }
+    }
+    // a library variable can exist several times (local copies with the same name): keep one
+    const byName = new Map();
+    for (const v of vars) { const k = variableTokenName(doc, v); if (!byName.has(k)) byName.set(k, v); }
+    vars = [...byName.values()];
     const collections = new Map();
     for (const v of vars) {
       const set = doc.variableSet(v.variableSetID);
@@ -125,7 +147,8 @@ export class TokenRegistry {
         const val = v.values[def] ?? Object.values(v.values)[0];
         if (val != null) lines.push(`  ${v.name}: ${v.type === 'FLOAT' && /^-?[\d.]+$/.test(val) && !/opacity|weight|z-?index|ratio/i.test(v.figmaName) ? val + 'px' : val}; /* ${col.name} / ${v.figmaName} */`);
       }
-      for (const m of col.modes.slice(1)) extraModes.push({ col, mode: m });
+      // every mode gets a block when there are several, so a layer pinned to the default mode works too
+      if (col.modes.length > 1) for (const m of col.modes) extraModes.push({ col, mode: m });
     }
     lines.push('}');
     for (const { col, mode } of extraModes) {
@@ -152,6 +175,7 @@ export function effectsCss(effects, reg) {
     else if (e.type === 'BACKGROUND_BLUR') css['backdrop-filter'] = `blur(${r2((e.radius || 0) / 2)}px)`;
     else css[`/* effect */`] = `${e.type} (not expressible in CSS)`;
   }
-  if (shadows.length) css['box-shadow'] = shadows.join(', ');
+  // Figma draws later effects on top; CSS draws the first shadow on top
+  if (shadows.length) css['box-shadow'] = shadows.reverse().join(', ');
   return css;
 }
