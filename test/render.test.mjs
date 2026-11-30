@@ -181,6 +181,30 @@ test('state differences leave out layers hidden in every instance (switched-off 
   for (const s of button) for (const p of Object.keys(s.changes)) assert.doesNotMatch(p, /Star|^X$/, `${p} is hidden in the dialog's buttons`);
 });
 
+test('state differences keep swapped icons (matched by layer key, not name; image exports are opaque)', { skip }, async () => {
+  const f = await open();
+  const r = await f.getFrame('321:9718', { write: false });
+  const hover = r.meta.states.find(s => s.component === 'Icon Button' && s.to?.State === 'Disabled');
+  assert.ok(hover, 'Icon Button disabled state');
+  assert.ok(hover.changes.Star, 'the icon (named Star in the component, swapped in the instances) still changes');
+});
+
+test('truncated text ends in an ellipsis after the last kept glyph', { skip }, async () => {
+  const { SvgRenderer } = await import('../src/svg.mjs');
+  const { Converter } = await import('../src/convert.mjs');
+  const { loadFig } = await import('../src/doc.mjs');
+  const d = await loadFig(SDS);
+  const src = d.nodes.find(n => n.type === 'TEXT' && (n.textData?.characters || '').length > 12 && n.derivedTextData?.glyphs?.length > 12);
+  const trunc = 6;
+  const n = { ...src, textTruncation: 'ENDING', derivedTextData: { ...src.derivedTextData, truncationStartIndex: trunc } };
+  const r = new SvgRenderer(d, new Converter(d, {}));
+  r.render(src); // sets up defs and stats
+  const svg = r.text(n);
+  assert.match(svg, /<text [^>]*>…<\/text>/);
+  const kept = src.derivedTextData.glyphs.filter(g => g.firstCharacter < trunc && g.commandsBlob != null).length;
+  assert.ok((svg.match(/<use /g) || []).length <= kept, 'no glyphs past the truncation point');
+});
+
 test('Google Fonts links only for families that are on Google Fonts', async () => {
   const { onGoogleFonts, fontWarning } = await import('../src/fonts.mjs');
   assert.equal(onGoogleFonts('Inter'), true);

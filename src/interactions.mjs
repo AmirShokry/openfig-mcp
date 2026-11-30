@@ -228,6 +228,22 @@ export function flattenStyles(spec, path = '', out = {}) {
   return out;
 }
 
+/**
+ * Layer path (as flattenStyles names it) -> chain of override keys from the root, e.g. "/12:3/45:6".
+ * `opaque` collects the chains of layers exported as one image, whose children aren't in the spec.
+ */
+export function layerChains(spec, path = '', chain = '', out = new Map(), opaque) {
+  if (!spec) return out;
+  out.set(path, chain);
+  if (spec.asset) { opaque?.add(chain); return out; }
+  const seen = {};
+  for (const c of spec.children || []) {
+    const k = c.name; seen[k] = (seen[k] || 0) + 1;
+    layerChains(c, `${path}${path ? ' > ' : ''}${k}${seen[k] > 1 ? `[${seen[k]}]` : ''}`, `${chain}/${c._key ?? `#${k}`}`, out, opaque);
+  }
+  return out;
+}
+
 const RESET = { background: 'transparent', 'background-color': 'transparent', color: 'inherit', 'box-shadow': 'none', outline: 'none', 'outline-offset': '0', border: 'none', 'border-top': 'none', 'border-right': 'none', 'border-bottom': 'none', 'border-left': 'none', opacity: '1', filter: 'none', 'backdrop-filter': 'none', 'text-decoration': 'none', 'text-shadow': 'none', transform: 'none' };
 
 function diffSpecs(a, b) {
@@ -264,19 +280,37 @@ export function variantStates(doc, converter, ConverterClass) {
   const flat = sym => {
     if (!specCache.has(idOf(sym))) {
       const sub = new ConverterClass(doc, { tokens: converter.tokens, assets: converter.assets });
-      specCache.set(idOf(sym), flattenStyles(sub.build(sym)));
+      const spec = sub.build(sym, null, sub.componentCtx(sym));
+      specCache.set(idOf(sym), { styles: flattenStyles(spec), chains: layerChains(spec) });
     }
     return specCache.get(idOf(sym));
+  };
+  const usedChains = new Map();
+  const chainsOf = key => {
+    if (!usedChains.has(key)) usedChains.set(key, (converter.instanceSpecs?.get(key) || []).map(s => {
+      const opaque = new Set();
+      return { shown: new Set(layerChains(s, '', '', new Map(), opaque).values()), opaque };
+    }));
+    return usedChains.get(key);
   };
   const push = (root, info, from, to, extra) => {
     const k = `${idOf(root)}>${idOf(to)}>${extra.trigger}>${(extra.pseudo || []).join()}`;
     if (seen.has(k)) return; seen.add(k);
-    let { changes, shows, hides } = diffSpecs(flat(root), flat(to));
-    // leave out layers that no instance in this frame shows (an icon switched off by a property)
-    const used = converter.instanceSpecs?.get(idOf(root));
-    if (used?.length) {
-      const visible = new Set(used.flatMap(s => Object.keys(flattenStyles(s))));
-      const keep = p => p === '(root)' || p === '' || visible.has(p);
+    const base = flat(root);
+    let { changes, shows, hides } = diffSpecs(base.styles, flat(to).styles);
+    // leave out layers hidden in every instance in this frame (an icon switched off by a property).
+    // Layers are matched by override key, not name: a swapped icon keeps its key but not its name.
+    // A layer only counts as hidden where its parent is shown as layers; under a swapped parent or
+    // inside an instance exported as one image it's unknown, so kept.
+    const used = chainsOf(idOf(root));
+    if (used.length) {
+      const keep = p => {
+        if (p === '(root)' || p === '') return true;
+        const c = base.chains.get(p);
+        if (c === undefined) return true;
+        const parent = c.slice(0, c.lastIndexOf('/'));
+        return !used.every(u => u.shown.has(parent) && !u.opaque.has(parent) && !u.shown.has(c));
+      };
       changes = Object.fromEntries(Object.entries(changes).filter(([p]) => keep(p)));
       hides = hides.filter(keep);
     }

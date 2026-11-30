@@ -657,6 +657,12 @@ export class Converter {
   }
 
   /** Context for descending into an instance's component children. */
+  /** Context for building a component on its own: its properties at their default values. */
+  componentCtx(sym) {
+    const { props } = this.enterInstance(sym, {}, sym, { levels: [], props: new Map() });
+    return { levels: [], props, explicit: new Set() };
+  }
+
   enterInstance(raw, n, sym, ctx) {
     const set = this.doc.componentSet(sym);
     const props = new Map(ctx.props);
@@ -743,6 +749,8 @@ export class Converter {
     const spec = { id: ctx.idPrefix ? `${ctx.idPrefix};${keyOf(raw)}` : idOf(raw), name: n.name, type: n.type };
     // where Figma placed this layer in its parent (its rotated bounding box), for exact flow positions
     Object.defineProperty(spec, '_fig', { value: figBox(n), enumerable: false });
+    // the layer's override key: the same in the component and in every instance of it, whatever it's named
+    Object.defineProperty(spec, '_key', { value: keyOf(raw), enumerable: false });
     spec.box = this.boxCss(n, parent, isRoot, this.doc.children(symForBox || raw));
     spec.style = this.styleCss(n);
     const st = n._textStyle || this.doc.styleRef(n.styleIdForText);

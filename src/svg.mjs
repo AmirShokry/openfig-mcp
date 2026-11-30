@@ -54,6 +54,15 @@ export function imageSize(b) {
 const MIME = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
 const sniff = b => b[0] === 0x89 ? 'png' : b[0] === 0xff ? 'jpg' : b[0] === 0x47 ? 'gif' : b[0] === 0x52 ? 'webp' : 'png';
 
+/** SVG font attributes for a Figma font name. */
+function fontAttrs(fontName) {
+  const style = fontName?.style || '';
+  const weight = /thin|hairline/i.test(style) ? 100 : /extra ?light|ultra ?light/i.test(style) ? 200 : /light/i.test(style) ? 300
+    : /semi ?bold|demi/i.test(style) ? 600 : /extra ?bold|ultra ?bold/i.test(style) ? 800 : /black|heavy/i.test(style) ? 900
+    : /bold/i.test(style) ? 700 : /medium/i.test(style) ? 500 : 400;
+  return { family: fontName?.family || 'sans-serif', weight, italic: /italic|oblique/i.test(style) };
+}
+
 const RENDERABLE = new Set(['FRAME', 'GROUP', 'SECTION', 'SYMBOL', 'INSTANCE', 'RECTANGLE', 'ROUNDED_RECTANGLE', 'ELLIPSE', 'VECTOR', 'STAR', 'LINE', 'REGULAR_POLYGON', 'BOOLEAN_OPERATION', 'TEXT', 'SHAPE_WITH_TEXT', 'STICKY', 'CONNECTOR', 'TABLE', 'WASHI_TAPE', 'HIGHLIGHT']);
 const CLIPPABLE = new Set(['FRAME', 'SYMBOL', 'INSTANCE']);
 
@@ -403,7 +412,7 @@ export class SvgRenderer {
     const runs = new Map();
     for (const g of glyphs) {
       if (g.commandsBlob === undefined || g.commandsBlob === null) continue;
-      if (trunc >= 0 && g.firstCharacter >= trunc && g.firstCharacter < chars.length) continue;
+      if (trunc >= 0 && g.firstCharacter >= trunc) continue; // truncated: the ellipsis is drawn below
       const sid = styleIds[g.firstCharacter] || 0;
       if (!runs.has(sid)) runs.set(sid, []);
       runs.get(sid).push(g);
@@ -423,6 +432,7 @@ export class SvgRenderer {
       }
       this.stats.glyphs += list.length;
     }
+    if (trunc >= 0) out += this.ellipsis(n, glyphs.filter(g => g.firstCharacter < trunc), styleIds, table, paintsFor);
     for (const dec of dt.decorations || []) {
       const paints = paintsFor(dec.styleID);
       const d = (dec.rects || []).map(r => `M${n3(r.x)} ${n3(r.y)}h${n3(r.w)}v${n3(r.h)}h${n3(-r.w)}Z`).join('');
@@ -446,6 +456,24 @@ export class SvgRenderer {
       return out + stroke;
     }
     return out;
+  }
+
+  /**
+   * The "…" of truncated text, right after the last glyph that is kept. Figma's stored glyphs past the
+   * truncation point don't reliably hold the ellipsis (a fallback font maps it to a single full stop),
+   * so it is set as text in the run's font, on the last glyph's baseline.
+   */
+  ellipsis(n, kept, styleIds, table, paintsFor) {
+    const last = kept.reduce((a, g) => (!a || (g.position?.x ?? 0) >= (a.position?.x ?? 0) && (g.position?.y ?? 0) >= (a.position?.y ?? 0) - 0.5 ? g : a), null);
+    const sid = last ? styleIds[last.firstCharacter] || 0 : 0;
+    const o = sid ? table.get(sid) : null;
+    const fs = last?.fontSize || o?.fontSize || n.fontSize || 16;
+    const paints = paintsFor(sid);
+    const f = paints[0] ? this.paint(paints[0], n.size?.x || 0, n.size?.y || 0) : { fill: '#000', opacity: 1 };
+    const x = last ? (last.position?.x ?? 0) + (last.advance || 0) * fs : 0;
+    const y = last ? (last.position?.y ?? 0) : fs;
+    const { family, weight, italic } = fontAttrs(o?.fontName || n.fontName);
+    return `<text x="${n3(x)}" y="${n3(y)}" font-family="${esc(family)}, sans-serif" font-size="${n3(fs)}" font-weight="${weight}"${italic ? ' font-style="italic"' : ''} fill="${f?.fill || '#000'}"${f?.opacity < 1 ? ` fill-opacity="${n3(f.opacity)}"` : ''}>…</text>`;
   }
 
   /** A glyph as a <use> of a shared outline (outlines repeat a lot: same character, same size). */
@@ -489,8 +517,7 @@ export class SvgRenderer {
     const w = n.size?.x || 0;
     const anchor = { CENTER: 'middle', RIGHT: 'end' }[n.textAlignHorizontal] || 'start';
     const x = anchor === 'middle' ? w / 2 : anchor === 'end' ? w : 0;
-    const family = n.fontName?.family || 'sans-serif';
-    const weight = /bold|black|heavy/i.test(n.fontName?.style || '') ? 700 : /medium|semi/i.test(n.fontName?.style || '') ? 500 : 400;
+    const { family, weight } = fontAttrs(n.fontName);
     const lines = chars.split('\n');
     const tspans = lines.map((l, i) => `<tspan x="${n3(x)}" y="${n3(lh * i + (lh + fs * 0.7) / 2)}">${esc(l)}</tspan>`).join('');
     return `<text font-family="${esc(family)}, sans-serif" font-size="${n3(fs)}" font-weight="${weight}" text-anchor="${anchor}" fill="${f?.fill || '#000'}"${f?.opacity < 1 ? ` fill-opacity="${n3(f.opacity)}"` : ''}>${tspans}</text>`;
