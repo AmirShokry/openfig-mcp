@@ -74,7 +74,7 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | `get_prototype_flows` | flows and every click/hover/timer link between screens, overlays (modals), URLs |
 | `export_svg` | any icon / logo / vector as SVG |
 | `check_fonts` | the fonts a frame or file needs, the file found for each, and which are missing |
-| `verify_implementation` | **checks the agent's result against the design**: opens the running page (URL or .html), compares every element tagged `data-figma-id="<id>"` with Figma's stored position and size, checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
+| `verify_implementation` | **checks the agent's result against the design**: opens the running page (URL or .html), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
 
 Plus an MCP prompt **`implement_frame`** (in VS Code: `/mcp.openfig.implement_frame`).
 
@@ -158,11 +158,20 @@ The server tells the agent (and the `implement_frame` prompt spells out) this wo
    blur, some blend modes) and are approximated there.
 2. **Tag the elements** it builds with the Figma ids: `data-figma-id="<id>"` (the `data-id` values in the
    export).
-3. **Verify at the end** with `verify_implementation`: the tool opens the running page, compares every
-   tagged element with Figma's stored geometry (default tolerance 0.5 px), checks the text and compares
-   pixels with the design, then lists what is off. The agent fixes those items from the data and verifies
-   again until it matches.
-4. **Mentions missing fonts** at the end (they fall back to system fonts in the meantime).
+3. **Override UI-library defaults that differ from the design.** When the project uses a component library
+   (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), the agent compares each component's
+   defaults with the Figma values (radius, padding, height, gap, background, border, shadow, typography,
+   icon size) and overrides the ones that differ, for example a dialog that is square by default but
+   rounded in Figma. Overrides go in the project's own code (theme overrides, style props/classes or a
+   local wrapper component), never in `node_modules` or the library's files.
+4. **Verify at the end** with `verify_implementation`: the tool opens the running page, compares every
+   tagged element with Figma's stored geometry (default tolerance 0.5 px) and its computed style with
+   Figma's (corner radius, background, border, shadow, opacity, text color, size, weight, line height and
+   letter spacing), checks the text and compares pixels with the design, then lists what is off. A style
+   difference on a library component usually means a library default is winning. The agent fixes those
+   items from the data and verifies again until it matches.
+5. **Reports at the end** which library defaults it overrode (component, property, library default →
+   Figma value, file changed) and which fonts are missing (they fall back to system fonts meanwhile).
 
 Verification needs Edge or Chrome installed (or `CHROME_PATH`).
 

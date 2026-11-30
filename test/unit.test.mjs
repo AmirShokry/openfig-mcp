@@ -234,3 +234,20 @@ test('fonts: project fonts folder, @font-face, and an ask-the-user warning for m
     }
   } finally { rmSync(proj, { recursive: true, force: true }); }
 });
+
+test('verify style check: library defaults that differ from Figma are listed, matching styles are not', async () => {
+  const { styleDiff } = await import('../src/verify.mjs');
+  const figma = { opacity: 1, border: 1, shadow: true, radius: [8, 8, 8, 8], background: { r: 255, g: 255, b: 255, a: 1 } };
+  const page = { radius: [8, 8, 8, 8], background: 'rgb(255, 255, 255)', backgroundImage: false, border: 0, insetShadow: true, shadow: true, opacity: 1 };
+  assert.deepEqual(styleDiff(figma, page), []);
+  // a library dialog: square paper, its own elevation removed, a different surface color
+  const lib = { ...page, radius: [0, 0, 0, 0], background: 'rgb(250, 250, 250)', shadow: false };
+  const props = styleDiff(figma, lib).map(d => d[0]);
+  assert.deepEqual(props.sort(), ['background', 'border-radius', 'shadow']);
+  // text: size, weight, line height, color
+  const t = { text: true, opacity: 1, border: 0, shadow: false, color: { r: 0, g: 0, b: 0, a: 1 }, fontSize: 16, fontWeight: 600, lineHeight: 24, letterSpacing: 0 };
+  const pt = { opacity: 1, shadow: false, textStroke: 0, color: 'rgba(0, 0, 0, 0.87)', fontSize: 14, fontWeight: 400, lineHeight: 20, letterSpacing: 0.15 };
+  assert.deepEqual(styleDiff(t, pt).map(d => d[0]).sort(), ['color', 'font-size', 'font-weight', 'letter-spacing', 'line-height'].sort());
+  // images carry their own shape and paint
+  assert.deepEqual(styleDiff(figma, { ...lib, media: true }), []);
+});

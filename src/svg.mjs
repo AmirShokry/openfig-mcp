@@ -259,7 +259,7 @@ export class SvgRenderer {
 
   paint(p, w, h) {
     const po = p.opacity ?? 1;
-    if (p.type === 'SOLID') { const c = this.color(p.color, p.colorVar); return { fill: rgb(c), opacity: (c.a ?? 1) * po }; }
+    if (p.type === 'SOLID') { const c = this.doc.paintColor(p, this.modeStack[this.modeStack.length - 1]); return { fill: rgb(c), opacity: c.a }; }
     if (!p.type?.startsWith('GRADIENT')) return null;
     const stopsSrc = p.stopsVar?.length === p.stops?.length ? p.stops.map((s, i) => ({ ...s, color: this.color(s.color, p.stopsVar[i]?.colorVar) })) : (p.stops || []);
     const stops = stopsSrc.map(s => `<stop offset="${n3(s.position)}" stop-color="${rgb(s.color)}"${(s.color?.a ?? 1) < 1 ? ` stop-opacity="${n3(s.color.a)}"` : ''}/>`).join('');

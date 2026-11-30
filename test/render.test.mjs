@@ -205,6 +205,26 @@ test('truncated text ends in an ellipsis after the last kept glyph', { skip }, a
   assert.ok((svg.match(/<use /g) || []).length <= kept, 'no glyphs past the truncation point');
 });
 
+test('verify_implementation lists UI-library style overrides (square, shadow-less dialog)', { skip, timeout: 180000 }, async (t) => {
+  const { verifyImplementation, verifyReport, findBrowser } = await import('../src/verify.mjs');
+  if (!findBrowser()) return t.skip('no Edge/Chrome');
+  const f = await open();
+  const out = mkdtempSync(join(tmpdir(), 'ofv-'));
+  try {
+    await f.getFrame('227:18235', { outDir: out });
+    const clean = await verifyImplementation(f, '227:18235', join(out, 'index.html'));
+    assert.equal(clean.styles.deviations.length, 0, verifyReport(clean));
+    // what a library dialog with its own defaults looks like
+    const { writeFileSync } = await import('fs');
+    writeFileSync(join(out, 'styles.css'), readFileSync(join(out, 'styles.css'), 'utf8') + '\n.dialog-body { border-radius: 0 !important; box-shadow: none !important; outline: none !important; }\n');
+    const r = await verifyImplementation(f, '227:18235', join(out, 'index.html'));
+    const body = r.styles.deviations.find(d => d.name === 'Dialog Body');
+    assert.ok(body, verifyReport(r));
+    assert.deepEqual(body.diffs.map(d => d[0]).sort(), ['border', 'border-radius', 'shadow']);
+    assert.match(verifyReport(r), /never by editing node_modules/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
 test('Google Fonts links only for families that are on Google Fonts', async () => {
   const { onGoogleFonts, fontWarning } = await import('../src/fonts.mjs');
   assert.equal(onGoogleFonts('Inter'), true);

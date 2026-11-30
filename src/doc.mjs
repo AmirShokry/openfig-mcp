@@ -121,6 +121,21 @@ export class FigDoc {
     return val.alias ? this.resolveVariable(val.alias, modes, depth + 1) : val;
   }
 
+  /**
+   * A SOLID paint's color and alpha (0–1, paint opacity included), resolved through its bound variable
+   * in the given modes. Figma copies a bound variable's alpha into the paint's opacity (stored color
+   * a=1, opacity = the variable's alpha in the default mode), so that opacity isn't applied again.
+   */
+  paintColor(p, modes) {
+    const po = p.opacity ?? 1;
+    const alias = p.colorVar?.value?.alias;
+    const v = alias && this.resolveVariable(alias, modes)?.colorValue;
+    if (!v) { const c = p.color || {}; return { ...c, a: (c.a ?? 1) * po }; }
+    const def = this.resolveVariable(alias, new Map())?.colorValue;
+    const mirrored = Math.abs(po - (def?.a ?? 1)) < 0.01;
+    return { ...v, a: (v.a ?? 1) * (mirrored ? 1 : po) };
+  }
+
   /** If a component lives in a variant set, return the set. */
   componentSet(sym) { const p = this.parent(sym); return p?.isStateGroup ? p : null; }
   variantProps(sym) {

@@ -718,7 +718,11 @@ export class Converter {
         if (sym) {
           cc = this.enterInstance(r, n, sym, c).childCtx;
           kids = this.doc.children(sym);
-          Object.assign(copy, this.instanceNode(r, n, sym), { guid, visible: true, parentIndex: copy.parentIndex, _fid: copy._fid });
+          // the instance's own fields as instanceNode resolves them (a swapped variant's radius, fills…):
+          // drop the copies left on the instance first, so a field the new variant doesn't set stays unset
+          const inst = this.instanceNode(r, n, sym);
+          for (const k of INSTANCE_SELF) if (!(k in inst)) delete copy[k];
+          Object.assign(copy, inst, { guid, visible: true, parentIndex: copy.parentIndex, _fid: copy._fid });
           copy.type = 'FRAME';
           delete copy.symbolData; delete copy.derivedSymbolData;
         }
