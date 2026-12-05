@@ -19,7 +19,7 @@ CLI:
 
 <frame> = node id ("1:234"), Figma URL with node-id, or frame name.
 Options:
-  --max-chars <n>   Character budget for one MCP tool response (default 40000; e.g. 120000 or 120k
+  --max-chars <n>   Character budget for one MCP tool response (default 100000; e.g. 200000 or 200k
                     for large-context models). Tools also accept a per-call maxChars.
 
 Env: OPENFIG_MCP_MAX_CHARS=<n>       same as --max-chars
@@ -44,6 +44,9 @@ if (!CMDS.has(argv[0])) {
   try { server = createServer({ paths: argv.filter(a => !a.startsWith('-')), maxChars }); }
   catch (e) { process.stderr.write(`[openfig-mcp] ${e.message}\n`); process.exit(1); }
   await server.connect(new StdioServerTransport());
+  // exit with the client (stdin closed, signal, parent gone) and stop any dev server started for verification
+  const { guardLifetime } = await import('../src/processes.mjs');
+  guardLifetime();
   process.stderr.write(`[openfig-mcp] ready (${argv.length ? argv.join(', ') : 'workspace roots / cwd'})\n`);
 } else {
   // ---------------- CLI
