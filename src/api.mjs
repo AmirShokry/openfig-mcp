@@ -214,7 +214,7 @@ export class FigFile {
    * Writes files to outDir, or by default to <OS temp>/openfig-mcp/<file>/<frame>-<id>
    * (OPENFIG_MCP_EXPORT_DIR overrides the root). Nothing is written into the workspace unless asked.
    */
-  async getFrame(ref, { outDir, write = true, maxChars = 40000, render = true, textSizing = 'exact', pinTextBoxes, roots = [] } = {}) {
+  async getFrame(ref, { outDir, write = true, maxChars = 100000, render = true, textSizing = 'exact', pinTextBoxes, roots = [] } = {}) {
     const doc = this.doc;
     const { node, ctx } = this.locate(ref);
     const conv = new Converter(doc, { textSizing: pinTextBoxes === false ? 'fluid' : pinTextBoxes === true ? 'exact' : textSizing });

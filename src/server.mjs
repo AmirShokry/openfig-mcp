@@ -1,18 +1,22 @@
 // MCP server exposing .fig files as LLM-ready design data.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { existsSync, readdirSync, statSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
 import { isAbsolute, join, resolve, basename } from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
-import { FigFile } from './api.mjs';
+import { FigFile, exportRoot } from './api.mjs';
 import { Converter, variantStates } from './convert.mjs';
 import { idOf } from './util.mjs';
+import { ensureServer, stopAll, runningServers } from './processes.mjs';
+import { harnessBlueprint, HARNESS_DIR } from './harness.mjs';
+import { findVerificationLeftovers, leftoversReport } from './cleanup.mjs';
 
 const PKG = createRequire(import.meta.url)('../package.json');
 
 /** Default character budget for one tool response. Override with --max-chars, OPENFIG_MCP_MAX_CHARS or per call. */
-export const DEFAULT_MAX_CHARS = 40000;
+export const DEFAULT_MAX_CHARS = 100000;
 export const MIN_MAX_CHARS = 2000;
 
 /** Resolve the response budget: explicit option, then OPENFIG_MCP_MAX_CHARS, then the default. Accepts "120000", "120k", "120_000". */
@@ -94,16 +98,61 @@ Typical workflow:
 1. list_frames → pick the screen/frame (ids look like "1:234"; Figma URLs with node-id also work).
 2. get_frame → the design data, taken directly from the file: summary (fonts, components + property values, tokens, hover/press/disabled states, animations, navigation/modals), spec.json and an HTML/CSS reproduction. Files: index.html, styles.css, tokens.css, fonts.css, spec.json, assets/ (SVG icons, images, fonts).
 3. Build from the DATA, not from the HTML: the values in the summary and spec.json (every layer's box, auto-layout, padding, gap, colors, typography, text, component props) are exact. The HTML reproduction is a reference: its layout matches Figma, but a few Figma features have no exact CSS equivalent (angular/diamond gradients, gradient strokes, background blur, some blend modes) and are approximated there. Never estimate values from an image. Reuse the exported assets and tokens; write idiomatic components (flex layouts, semantic tags, the project's framework) instead of copying absolute positioning.
-4. Tag the elements you build with the Figma ids (data-figma-id="<id>", the data-id values in the export / ids in spec.json) — at least the frame root, sections, components and text. When a UI library renders an element, tag the element that paints it (e.g. the dialog's paper/surface, not an outer wrapper).
+4. Tag the elements you build with the Figma ids (data-figma-id="<id>", the data-id values in the export / ids in spec.json) — at least the frame root, sections, components and text. When a UI library renders an element, tag the element that paints it (e.g. the dialog's paper/surface, not an outer wrapper). These tags are temporary, for verification only: add them in one place per element and nothing else (no other debug attributes or ids); remove them in step 8.
+   COMMENTS: don't mention Figma in the code. No comments like "// Figma: border 1px", "/* from figma */", "# figma", "<!-- Figma frame -->", and no Figma ids or layer names in comments, class names or variable names. Write the code as if it were hand-written for the project; only comment where the code itself needs explaining, as you normally would.
 5. UI LIBRARIES (MUI, AppKit, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…): the design wins over the library's defaults. For every library component you use, compare its defaults with the Figma values — corner radius, padding, height, gap, background, border, shadow, typography, icon size — and override each one that differs (e.g. a dialog whose surface is square by default but rounded in Figma). Make the overrides in the project's own code (theme overrides, the component's style props/classes, or a local wrapper component), never by editing node_modules or the library's files. Keep a list of every library default you overrode.
-6. VERIFY at the end: run your implementation (dev server URL or an .html file) and call verify_implementation with the frame. It compares every tagged element with Figma's geometry and computed styles (radius, background, border, shadow, opacity, text style) and the page's pixels with the design, and lists what is off. Fix the listed items from the exact data and verify again until it reports a match (or only differences you can explain, e.g. fonts not installed).
+6. VERIFY at the end: call verify_implementation with the frame and where the implementation runs: an .html file, or the dev server URL plus "command" (e.g. "npm run dev") — the tool starts that server once, reuses it for every verification and is stopped by finish_verification in step 8. Don't start dev servers, preview servers or watchers in background terminals for this.
+   Page behind a login, or needing a backend or data you don't have? Call get_preview_harness with the frame and the component that implements it. It gives a blueprint to start from: a worked React example (Vite or esbuild) that renders that one component at the frame's size, with providers / props / mocks files. It's an example, not a requirement: extend it, adapt it to the project's framework or language (Vue, Svelte, Angular, Solid, Flutter web, server templates, Storybook stories…) or replace it with your own approach. Whatever you build only has to meet the harness contract: (a) it lives in <project>/.openfig-harness/ and doesn't change the app's code; (b) one command serves it in the foreground on a URL (pass both to verify_implementation as "command" and "target"); (c) the page renders the screen inside an element tagged data-figma-id="<frame id>" and sized like the frame; (d) login, backend and data are replaced with mocks (providers, props, network answers).
+   verify_implementation compares every tagged element with Figma's geometry and computed styles (radius, background, border, shadow, opacity, text style) and the page's pixels with the design, and lists what is off. Fix the listed items from the exact data and verify again until it reports a match (or only differences you can explain, e.g. fonts not installed).
 7. Fonts: the export includes every design font found locally (fonts.css + assets/fonts). A missing font never blocks the work: it falls back to a system font. Keep going.
-8. When you finish, tell the user: the UI library defaults you overrode (component, property, library default → Figma value, file changed) and any missing fonts (the response lists them with where to put the files).
+8. BEFORE YOU MARK THE IMPLEMENTATION COMPLETE: remove everything you added only for verification. Keep a list of every file you create or edit as you work. After the final verification, remove from your own changes every data-figma-id (and similar) attribute and every comment that mentions Figma, delete the preview harness folder (.openfig-harness) if you made one, and stop any process you started yourself. Then call finish_verification with that list of files: it stops the servers the tool started and reports any attribute or Figma comment still in those files (it changes nothing). Remove the ones you added, leave anything that was already in the code before your work, and call it again until it reports clean. Never mark the work complete with verification attributes, Figma comments, a harness or servers left behind.
+9. When you finish, tell the user: the UI library defaults you overrode (component, property, library default → Figma value, file changed) and any missing fonts (the response lists them with where to put the files).
+Long responses: a response that ends with "… TRUNCATED: characters X–Y of Z shown" continues; call read_more with the cursor it gives (and again with each new cursor) until it says it is the end, or open the full response file it names. Don't assume a truncated response is complete.
 Optional: render_frame returns a PNG for a quick visual overview; not needed to implement a frame.
-Other tools: check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
+Other tools: read_more, get_preview_harness, finish_verification, check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
+
+const FINISH_NOTE = 'When the implementation matches (your last verification): remove the data-figma-id attributes and any Figma comments you added, delete the preview harness folder if you made one, then call finish_verification with the list of files you created or edited. It stops the servers started for verification and reports anything left; call it until it reports clean, before you mark the work complete.';
+
+// ---------------------------------------------------------------- long responses, read in parts
+// A text response over the budget is written in full to <export dir>/responses/<id>.txt and returned in
+// parts: each part ends with a cursor ("<id>:<offset>") that read_more continues from. Nothing is kept in
+// memory, so cursors survive a server restart (until the OS cleans its temp folder).
+const responsesDir = () => join(exportRoot(), 'responses');
+export function storeResponse(text) {
+  const id = createHash('sha1').update(text).digest('hex').slice(0, 16);
+  const dir = responsesDir();
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${id}.txt`);
+  if (!existsSync(file)) writeFileSync(file, text);
+  return { id, text, file };
+}
+function loadResponse(cursor) {
+  const m = String(cursor).trim().match(/^([a-f0-9]{16}):(\d+)$/);
+  if (!m) throw new Error(`Invalid cursor "${cursor}": use the cursor given at the end of a truncated response, e.g. "0123456789abcdef:100000".`);
+  const file = join(responsesDir(), `${m[1]}.txt`);
+  if (!existsSync(file)) throw new Error(`That response is no longer stored (${file}). Call the tool again.`);
+  return { r: { id: m[1], text: readFileSync(file, 'utf8'), file }, offset: +m[2] };
+}
+/** The part of a stored response from `offset` that fits in `max` characters, with how to read the rest. */
+export function page({ id, text, file }, offset, max) {
+  const total = text.length;
+  if (offset >= total) return `(End of the response: all ${total} characters were returned.)`;
+  const endNote = `\n\n(End of the response: characters ${offset}–${total} of ${total}.)`;
+  if (total - offset + (offset ? endNote.length : 0) <= max) return offset ? text.slice(offset) + endNote : text.slice(offset);
+  const note = end => `\n\n… TRUNCATED: characters ${offset}–${end} of ${total} shown (response limit ${max}). ` +
+    `To read the rest, call read_more with cursor "${id}:${end}" (repeat with the cursor each part gives until it says it's the end), ` +
+    `or open the full response at ${file}. A larger maxChars returns more per call.`;
+  const room = Math.max(500, max - note(total).length); // the note at its longest
+  let end = Math.min(total, offset + room);
+  const nl = text.lastIndexOf('\n', end);
+  if (nl > offset + room / 2) end = nl + 1; // end on a whole line
+  return text.slice(offset, end) + note(end);
+}
 
 export function createServer({ paths = [], cwd, maxChars } = {}) {
   const ws = new Workspace({ paths, cwd });
+  /** The user's project folders: the client's workspace roots, else the working directory. */
+  const projectDirs = () => (ws.roots.length ? ws.roots : [ws.cwd]);
   const limit = resolveMaxChars(maxChars);
   const pkg = { name: PKG.name, version: PKG.version };
   const server = new McpServer(pkg, { instructions: INSTRUCTIONS, capabilities: { logging: {} } });
@@ -131,20 +180,23 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
       throw hits.length ? new Error(`"${frame}" exists in several files — pass "file":\n${hits.map(h => '  ' + h.path).join('\n')}`) : e;
     }
   }
-  /** Keep every text part within the response budget (images are not counted). */
+  /** Keep every text part within the response budget (images are not counted): the rest is read with read_more. */
   const cap = (res, max) => {
-    for (const c of res?.content || []) {
-      if (c.type === 'text' && c.text.length > max) {
-        const note = `\n\n… truncated at ${max} characters (response limit). Ask for a smaller node, pass a larger maxChars, or read the files written to disk.`;
-        c.text = c.text.slice(0, Math.max(0, max - note.length)) + note;
-      }
-    }
+    for (const c of res?.content || []) if (c.type === 'text' && c.text.length > max) c.text = page(storeResponse(c.text), 0, max);
     return res;
   };
-  const tool = (name, description, shape, fn) => server.registerTool(name, { description, inputSchema: shape }, async args => {
-    try { return cap(await fn(args), args?.maxChars || limit); } catch (e) { return fail(e); }
+  const tool = (name, description, shape, fn, { paged = false } = {}) => server.registerTool(name, { description, inputSchema: shape }, async args => {
+    try { const res = await fn(args); return paged ? res : cap(res, args?.maxChars || limit); } catch (e) { return fail(e); }
   });
   const maxCharsArg = z.number().int().min(MIN_MAX_CHARS).max(5_000_000).optional().describe(`Character budget for this response (server default ${limit}). Raise it for large-context models, lower it for small ones. Full files are always written to disk.`);
+
+  tool('read_more', 'Continue a response that was TRUNCATED: pass the cursor given at its end to get the next part (each part gives the cursor for the one after it, until the end).', {
+    cursor: z.string().describe('The cursor from the end of the truncated response, e.g. "0123456789abcdef:100000".'),
+    maxChars: maxCharsArg,
+  }, async ({ cursor, maxChars }) => {
+    const { r, offset } = loadResponse(cursor);
+    return { content: [{ type: 'text', text: page(r, offset, maxChars || limit) }] };
+  }, { paged: true });
 
   tool('list_fig_files', 'List the Figma .fig files available in the workspace (or passed on the command line).', {}, async () => {
     await refreshRoots();
@@ -179,6 +231,7 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     includeHtml: z.boolean().optional().describe('Include HTML/CSS inline in the response (default true).'),
     textSizing: z.enum(['exact', 'fluid']).optional().describe('exact (default): text boxes get the size Figma measured, so the layout matches the design exactly. fluid: text that hugs its content is sized by the browser (only exact with the same fonts).'),
   }, async ({ file, frame, outDir, maxChars = limit, includeHtml = true, textSizing }) => {
+    await refreshRoots();
     const f = await open(file, frame);
     const r = await f.getFrame(frame, { outDir, maxChars, textSizing, roots: ws.roots });
     const out = [r.summary];
@@ -216,13 +269,89 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     tolerance: z.number().min(0).optional().describe('Allowed difference in px (default 0.5).'),
     waitMs: z.number().int().min(0).optional().describe('Extra time to wait after load (animations, data), in ms.'),
     outDir: z.string().optional().describe('Where to write implementation.png, design.png and diff.png (default: next to the frame export in the OS temp dir).'),
-  }, async ({ file, frame, target, selector, tolerance, waitMs, outDir }) => {
+    command: z.string().optional().describe('Command that serves the target URL, e.g. "npm run dev". The tool starts it (in `cwd`) if the URL doesn\'t answer, keeps it running for every later verification and stops it when the MCP server exits. Use this instead of starting the dev server in a terminal yourself.'),
+    cwd: z.string().optional().describe('Folder to run `command` in (default: the workspace folder).'),
+    startTimeoutMs: z.number().int().min(1000).max(600000).optional().describe('How long to wait for the URL to answer after starting `command` (default 120000).'),
+  }, async ({ file, frame, target, selector, tolerance, waitMs, outDir, command, cwd, startTimeoutMs }) => {
+    await refreshRoots();
     const f = await open(file, frame);
     const { verifyImplementation, verifyReport } = await import('./verify.mjs');
     const { exportRoot } = await import('./api.mjs');
+    let served = null;
+    if (command) {
+      if (!/^https?:\/\//i.test(target)) throw new Error('`command` needs `target` to be the URL it serves (http://…).');
+      served = await ensureServer(target, command, cwd ? resolve(projectDirs()[0], cwd) : projectDirs()[0], { timeoutMs: startTimeoutMs });
+    }
     const dir = outDir || join(exportRoot(), 'verify', String(frame).replace(/[^a-z0-9]+/gi, '-').slice(0, 60));
     const r = await verifyImplementation(f, frame, target, { selector, tolerance, waitMs, outDir: dir });
-    return text(verifyReport(r));
+    const notes = [];
+    if (served?.started) notes.push(`Started "${command}" (pid ${served.pid}) for this check; it stays up for the next verifications and stops when this MCP session ends.`);
+    if (served?.reused) notes.push(`Reused the "${command}" server started earlier.`);
+    return text(verifyReport(r) + (notes.length ? `\n\n${notes.join(' ')}` : '') + `\n\n${FINISH_NOTE}`);
+  });
+
+  tool('get_preview_harness', 'Blueprint for previewing a page that sits behind a login or needs a backend: a worked React example (with Vite, or with esbuild when the project has no Vite) of a small harness page that renders ONE component (the one implementing the frame) at the frame\'s size, tagged with the frame id, inside providers / props / network-mock files. The frame id, size, port, component import and paths are filled in. It is an example to extend, adapt to any framework or language, or replace with your own approach: whatever you build only has to meet the harness contract given in the response. Returns the target and command to pass to verify_implementation; finish_verification stops the server and deletes the folder.', {
+    file: fileArg, frame: frameArg,
+    component: z.string().optional().describe('The component file implementing the frame, relative to the project (e.g. "src/pages/Dashboard.tsx").'),
+    exportName: z.string().optional().describe('Named export of the component (default: the default export).'),
+    engine: z.enum(['vite', 'esbuild']).optional().describe('Which example: "vite" (default when the project has Vite: uses its config, plugins and aliases) or "esbuild" (React without Vite, e.g. Next.js or webpack projects).'),
+    project: z.string().optional().describe('Project folder (where package.json is), default: the workspace folder.'),
+  }, async ({ file, frame, component, exportName, engine, project }) => {
+    await refreshRoots();
+    const f = await open(file, frame);
+    const { node } = f.locate(frame);
+    const id = idOf(node);
+    const root = project ? resolve(projectDirs()[0], project) : projectDirs()[0];
+    const h = await harnessBlueprint(root, { component, exportName, frameId: id, width: node.size.x, height: node.size.y, engine });
+    const lang = n => (n.endsWith('.html') ? 'html' : n.endsWith('.mjs') ? 'js' : n.split('.').pop());
+    const adapt = h.framework && !['react', 'preact'].includes(h.framework)
+      ? `This project uses ${h.framework}, not React: keep the roles of the files below but write them the ${h.framework} way (its mount API in the entry, its providers/plugins, its Vite plugin through the project's config, or its own dev tooling).`
+      : !h.framework ? 'No JavaScript framework was detected in package.json: if the screen is built with something else (server templates, another language, a native or Flutter web build…), build the harness the way that stack serves a single page, keeping the contract.' : null;
+    return text([
+      `# Preview harness blueprint for "${node.name}" (${id}): React + ${h.engine === 'vite' ? 'Vite' : 'esbuild'}`,
+      '',
+      '## Harness contract',
+      'The blueprint below is one worked example. Extend it, adapt it to the project\'s framework or language, or replace it with your own approach (an existing Storybook story, a route behind a dev-only flag, the framework\'s own preview tooling…). Any harness works if it meets these four rules:',
+      `1. It lives in ${join(h.root, HARNESS_DIR)} and doesn't change the app's code; delete the folder when the verification is done.`,
+      '2. One command serves it in the foreground on a URL. Pass them to verify_implementation as "command" and "target"; it starts the server once and reuses it, and finish_verification stops it. Never start it in a background terminal.',
+      `3. The page renders the screen inside an element tagged data-figma-id="${id}" and sized ${Math.round(node.size.x)}×${Math.round(node.size.y)}px, like the frame.`,
+      '4. Login, backend and data are replaced with mocks (providers with mock values, props, network answers) showing the content of the design.',
+      ...(adapt ? ['', adapt] : []),
+      '',
+      `## Blueprint (React + ${h.engine === 'vite' ? 'Vite' : 'esbuild'})`,
+      `Write these files to ${h.dir} and complete the parts marked COMPLETE. The structure:`,
+      '- index.html + main: render the screen inside a frame element sized like the design and tagged with its id',
+      '- providers: the app\'s own providers with mock values (router, theme, data/store, auth with a signed-in mock user, i18n) and its global CSS',
+      '- props: the screen\'s props, with the content shown in the design',
+      '- mocks: answers for the requests the screen makes, so no backend or login is needed',
+      ...(h.engine === 'vite' ? ['- vite.config.mjs: reuses the project\'s Vite config (plugins, aliases, CSS), rooted in the harness folder'] : ['- served by esbuild: bundles the entry (tsconfig paths and CSS imports included) and serves the folder']),
+      'Add more mocks, providers or files as the screen needs them.',
+      ...(h.next ? ['', 'Next.js: modules that need the Next runtime (next/navigation, next/router, next/image, server components) must be mocked or provided in providers; next/link renders as a plain link.'] : []),
+      ...(h.engine === 'esbuild' ? ['esbuild runs no Babel or SVGR plugins: an SVG imported as a React component needs a replacement in the harness.'] : []),
+      '',
+      ...Object.entries(h.files).flatMap(([n, body]) => [`## ${n}`, '```' + lang(n), body.trimEnd(), '```', '']),
+      'Then verify with (verify_implementation starts this server once and reuses it; on a build error, fix the harness and verify again):',
+      '```json',
+      JSON.stringify({ frame: id, target: h.url, command: h.command, cwd: h.root }, null, 2),
+      '```',
+      'When done: delete this folder, and call finish_verification with the files you changed (it stops the server).',
+    ].join('\n'));
+  });
+
+  tool('finish_verification', 'LAST STEP, before you mark the implementation complete. Stops every dev/preview server the tool started for verification, and checks the files you created or edited (pass the list you kept) for leftover verification attributes (data-figma-id="…", data-figma-*, figma-id, data-id with a Figma id) and comments that mention Figma ("// Figma: …", "/* from figma */", "<!-- Figma … -->"). It only reports: nothing is changed. Remove what you added yourself, delete the preview harness folder if you made one, and call it again until it reports clean.', {
+    files: z.array(z.string()).describe('Every file you created or edited in this work (paths relative to the project or absolute). Keep this list as you go.'),
+    dir: z.string().optional().describe('Project folder the paths are relative to (default: the workspace folder).'),
+  }, async ({ files, dir }) => {
+    await refreshRoots();
+    const base = dir ? resolve(projectDirs()[0], dir) : projectDirs()[0];
+    const servers = runningServers();
+    stopAll();
+    const lines = [];
+    if (servers.length) lines.push(`Stopped ${servers.length} server${servers.length > 1 ? 's' : ''} started for verification: ${servers.map(s => `"${s.command}"`).join(', ')}.`);
+    const harness = [...new Set([base, ...projectDirs()].map(d => join(d, HARNESS_DIR)))].filter(existsSync);
+    if (harness.length) lines.push(`The preview harness is still there: ${harness.join(', ')}. Delete it (it was only for verification).`);
+    lines.push(leftoversReport(findVerificationLeftovers(files, { base })));
+    return text(lines.join('\n\n'));
   });
 
   tool('check_fonts', 'List the fonts a frame (or the whole file) needs, the font file found for each (project fonts/ folder, OPENFIG_MCP_FONT_DIRS or installed fonts), and which are missing (those fall back to system fonts; mention them to the user when you finish).', {
@@ -321,7 +450,7 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
       role: 'user', content: {
         type: 'text', text:
           `Implement the Figma frame "${frame}"${file ? ` from ${file}` : ''}${stack ? ` using ${stack}` : ' using this project\'s framework and conventions'}.\n` +
-          `1. Call get_frame for it. Build from its data — the summary and spec.json hold the exact values from the file (boxes, auto-layout, padding, gap, colors, typography, text, component props). Use the HTML reproduction only as a reference; it approximates a few effects CSS can't express.\n2. Reuse the exported assets (SVG icons, images, fonts) from the export folder and the tokens from tokens.css (map them to the project's theme).\n3. Build reusable components for repeated Figma components (see "Components used") and implement the hover/active/disabled states and animations listed in the summary.\n4. Use flexbox/grid layouts where the design uses auto-layout; keep exact spacing, sizes, colors and typography.\n5. If you use a UI library's components (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), check each one's defaults against the Figma values (radius, padding, height, gap, background, border, shadow, typography, icon size) and override every default that differs, in the project's own code (theme overrides, style props/classes or a local wrapper), never in node_modules or the library's files. Note each override.\n6. Put data-figma-id="<Figma id>" on the elements you build (the data-id values in the export): the frame root, sections, components and text. For library components, put it on the element that paints the component (e.g. the dialog's paper, not its outer wrapper).\n7. Run your implementation and call verify_implementation with this frame and its URL or .html file. Fix everything it lists (geometry and styles) using the exact data, and verify again until it reports a match.\n8. When you finish, tell the user which UI library defaults you overrode (component, property, library default → Figma value, file changed) and, if the summary lists missing fonts, which fonts to add and where (keep the fallback meanwhile).`
+          `1. Call get_frame for it. Build from its data — the summary and spec.json hold the exact values from the file (boxes, auto-layout, padding, gap, colors, typography, text, component props). Use the HTML reproduction only as a reference; it approximates a few effects CSS can't express.\n2. Reuse the exported assets (SVG icons, images, fonts) from the export folder and the tokens from tokens.css (map them to the project's theme).\n3. Build reusable components for repeated Figma components (see "Components used") and implement the hover/active/disabled states and animations listed in the summary.\n4. Use flexbox/grid layouts where the design uses auto-layout; keep exact spacing, sizes, colors and typography.\n5. If you use a UI library's components (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), check each one's defaults against the Figma values (radius, padding, height, gap, background, border, shadow, typography, icon size) and override every default that differs, in the project's own code (theme overrides, style props/classes or a local wrapper), never in node_modules or the library's files. Note each override.\n6. Put data-figma-id="<Figma id>" on the elements you build (the data-id values in the export): the frame root, sections, components and text. For library components, put it on the element that paints the component (e.g. the dialog's paper, not its outer wrapper). These tags are temporary: add nothing else for debugging. Don't mention Figma in comments (no "// Figma: …", "# figma", "<!-- Figma … -->"), class names or variable names.\n7. Call verify_implementation with this frame and the .html file, or the dev server URL plus command (e.g. "npm run dev") so the tool starts, reuses and stops the server itself — don't start servers in background terminals. If the page needs a login or a backend, call get_preview_harness with the frame and the component file and start from its blueprint (a React example): extend it, adapt it to this project's framework or language, or replace it with your own approach, as long as it meets the harness contract it gives (lives in .openfig-harness/, served by one foreground command, renders the screen in an element tagged with the frame id and sized like the frame, mocks instead of login/backend). Pass its target and command to verify_implementation. Fix everything verify_implementation lists (geometry and styles) using the exact data, and verify again until it reports a match.\n8. Before you mark the work complete: keep a list of every file you create or edit as you go; after the final verification remove the data-figma-id attributes and any Figma comments you added, delete the .openfig-harness folder if you made one, and stop any process you started yourself. Then call finish_verification with that list — it stops the servers started for verification and reports anything left in those files without changing anything. Remove what you added (keep what was there before) and call it again until it reports clean.\n9. When you finish, tell the user which UI library defaults you overrode (component, property, library default → Figma value, file changed) and, if the summary lists missing fonts, which fonts to add and where (keep the fallback meanwhile).`
       }
     }]
   }));
