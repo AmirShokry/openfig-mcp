@@ -47,7 +47,7 @@ test('--max-chars caps every response; a per-call maxChars overrides it', async 
     const tokens = await call('get_design_tokens', { format: 'json' });
     assert.ok(tokens.text.length <= 2000);
     const big = await call('get_design_tokens', { format: 'json', maxChars: 100000 });
-    assert.ok(!/truncated at 2000/.test(big.text));
+    assert.ok(!/TRUNCATED/.test(big.text));
     const { tools } = await client.listTools();
     assert.match(JSON.stringify(tools.find(t => t.name === 'get_frame').inputSchema), /server default 2000/);
   } finally { await client.close(); }
@@ -74,5 +74,36 @@ test('a relative file in args is resolved against the client workspace roots', a
     const r = await call('list_frames');
     assert.ok(!r.isError, r.text);
     assert.match(r.text, /clip-test\.fig/);
+  } finally { await client.close(); }
+});
+
+test('a truncated response says so and read_more returns the rest, part by part, until the end', async () => {
+  const { storeResponse, page } = await import('../src/server.mjs');
+  // a long response: 300 numbered lines
+  const full = Array.from({ length: 300 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n');
+  const first = page(storeResponse(full), 0, 2000);
+  assert.ok(first.length <= 2000, `first part of ${first.length} chars`);
+  assert.match(first, /TRUNCATED: characters 0–\d+ of \d+ shown \(response limit 2000\)/);
+  const { client, call } = await connect([join(fixtures, 'basic-shapes.fig'), '--max-chars', '2000']);
+  try {
+    const strip = t => t.replace(/\n\n… TRUNCATED:[\s\S]*$/, '').replace(/\n\n\(End of the response:[^)]*\)$/, '');
+    let text = first, joined = '', parts = 0;
+    for (;;) {
+      assert.ok(text.length <= 2000, `part of ${text.length} chars`);
+      const body = strip(text);
+      assert.ok(parts === 0 || body.startsWith('line '), 'parts end on whole lines');
+      joined += body;
+      parts++;
+      const m = text.match(/read_more with cursor "([a-f0-9]{16}:\d+)"/);
+      if (!m) break;
+      text = (await call('read_more', { cursor: m[1] })).text; // through the MCP server
+    }
+    assert.ok(parts > 5);
+    assert.match(text, /End of the response/);
+    assert.equal(joined, full);
+    const bad = await client.callTool({ name: 'read_more', arguments: { cursor: 'nope' } });
+    assert.ok(bad.isError);
+    // a response that fits is returned as it is
+    assert.equal(page(storeResponse('short'), 0, 2000), 'short');
   } finally { await client.close(); }
 });
