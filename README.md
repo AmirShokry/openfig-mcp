@@ -73,8 +73,11 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | `search_nodes` | find layers by name or text ("Sign in", "price") |
 | `get_prototype_flows` | flows and every click/hover/timer link between screens, overlays (modals), URLs |
 | `export_svg` | any icon / logo / vector as SVG |
+| `get_preview_harness` | blueprint for previewing a page behind a login or that needs a backend: a worked React example (Vite, or esbuild without Vite) of a harness that renders the one component at the frame's size with mock providers, props and network answers, with the frame id, size, port and paths filled in, plus the harness contract. The agent extends it, adapts it to any framework or language, or replaces it with its own approach, as long as the contract holds |
+| `finish_verification` | the agent's last step before it marks the work complete: stops every dev/preview server the tool started, and checks the files the agent created or edited (it passes the list it kept) for leftover `data-figma-id` (and similar) attributes and comments that mention Figma. Report only: it changes nothing, the agent removes what it added and calls it again until clean |
+| `read_more` | continues a response that was truncated: takes the cursor given at its end and returns the next part |
 | `check_fonts` | the fonts a frame or file needs, the file found for each, and which are missing |
-| `verify_implementation` | **checks the agent's result against the design**: opens the running page (URL or .html), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
+| `verify_implementation` | **checks the agent's result against the design**: opens the page (an .html file, or a URL; with `command`, e.g. `npm run dev`, the tool starts that dev server itself, reuses it for later checks and stops it), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
 
 Plus an MCP prompt **`implement_frame`** (in VS Code: `/mcp.openfig.implement_frame`).
 
@@ -93,19 +96,25 @@ Plus an MCP prompt **`implement_frame`** (in VS Code: `/mcp.openfig.implement_fr
 
 ### Response size
 
-Each tool response is kept within a character budget, **40,000 by default**. `get_frame` and
-`get_component` fit inside it by collapsing deep subtrees (with a pointer to drill in: `get_frame` on a
-section id). Other tools are cut off with a note. The full files are always written to disk.
+Each tool response is kept within a character budget, **100,000 characters by default** (about 25k
+tokens). `get_frame` and `get_component` fit inside it by collapsing deep subtrees (with a pointer to
+drill in: `get_frame` on a section id). The full files are always written to disk.
+
+A response that is still longer is never silently cut. The tool writes it in full to the export folder
+(`<temp>/openfig-mcp/responses/`) and returns the first part, ending with a note: how many characters
+were shown out of the total, and a cursor. The agent calls `read_more` with that cursor to get the next
+part (each part gives the cursor for the one after it, until the end), or opens the file directly.
+Nothing is kept in memory, so a cursor still works after the server restarts.
 
 Set the budget to match your model's context window:
 
 | Where | Example | Scope |
 |---|---|---|
-| server args | `"args": ["-y", "openfig-mcp", "design.fig", "--max-chars", "120000"]` | every response |
-| env | `"env": { "OPENFIG_MCP_MAX_CHARS": "120k" }` | every response |
+| server args | `"args": ["-y", "openfig-mcp", "design.fig", "--max-chars", "200000"]` | every response |
+| env | `"env": { "OPENFIG_MCP_MAX_CHARS": "200k" }` | every response |
 | tool argument | `get_frame` with `"maxChars": 200000` | that one call (overrides the above) |
 
-Use a lower value (for example `16000`) for small-context models, and a higher one (`120k`–`400k`)
+Use a lower value (for example `30000`) for small-context models, and a higher one (`200k`–`400k`)
 for large-context models that should get a whole screen in one response.
 
 ## What is extracted
@@ -169,11 +178,33 @@ The server tells the agent (and the `implement_frame` prompt spells out) this wo
    Figma's (corner radius, background, border, shadow, opacity, text color, size, weight, line height and
    letter spacing), checks the text and compares pixels with the design, then lists what is off. A style
    difference on a library component usually means a library default is winning. The agent fixes those
-   items from the data and verifies again until it matches.
-5. **Reports at the end** which library defaults it overrode (component, property, library default →
+   items from the data and verifies again until it matches. For a dev server it passes the URL plus
+   `command` (e.g. `npm run dev`): the tool starts the server once and reuses it for every check, so no
+   background terminals pile up.
+   **Pages behind a login** (or that need a backend): the agent calls `get_preview_harness` and starts
+   from its blueprint, a worked React example (with Vite, reusing the project's config, plugins and
+   aliases; or with esbuild when there's no Vite) that renders just the component at the frame's size,
+   wrapped in the app's providers with mock values, with mock props and network answers. It's an example,
+   not a requirement: the agent extends it, adapts it to any framework or language, or replaces it (e.g.
+   with a Storybook story), as long as it meets the harness contract:
+   - it lives in `.openfig-harness/` (deleted when done) and doesn't change the app's code;
+   - one foreground command serves it on a URL (given to `verify_implementation`, which starts it);
+   - the screen renders inside an element tagged with the frame id and sized like the frame;
+   - login, backend and data are replaced with mocks.
+5. **Cleans up before marking the work complete.** The agent keeps a list of the files it creates or
+   edits. After the final verification it removes the `data-figma-id` attributes and any Figma comments it
+   added, deletes the preview harness folder, then calls `finish_verification` with its list: the tool
+   stops the servers it started and reports any attribute or Figma comment still in those files, without
+   changing anything. The agent removes what it added, keeps what was there before, and calls it again
+   until it reports clean. The agent is also told not to write comments that mention Figma
+   (`// Figma: border 1px`, `# figma`) in the first place.
+6. **Reports at the end** which library defaults it overrode (component, property, library default →
    Figma value, file changed) and which fonts are missing (they fall back to system fonts meanwhile).
 
 Verification needs Edge or Chrome installed (or `CHROME_PATH`).
+
+The server exits when the client disconnects, including when only the `npx` wrapper process is killed
+(it watches its parent process), and stops any dev or preview server it started.
 
 ## Fidelity
 
@@ -236,7 +267,7 @@ fig.tokens().css;
 
 | Option | |
 |---|---|
-| `--max-chars <n>` / `OPENFIG_MCP_MAX_CHARS=<n>` | character budget for one tool response (default `40000`; `120k` style values work). See [Response size](#response-size) |
+| `--max-chars <n>` / `OPENFIG_MCP_MAX_CHARS=<n>` | character budget for one tool response (default `100000`; `200k` style values work). See [Response size](#response-size) |
 | `OPENFIG_MCP_EXPORT_DIR=<dir>` | root folder for `get_frame` exports when no `outDir` is given (default: `<OS temp>/openfig-mcp`) |
 | `OPENFIG_MCP_FONT_DIRS=dir1;dir2` | extra folders searched for the design's font files (after `fonts/` next to the .fig and in the workspace). See [Fonts](#fonts) |
 
