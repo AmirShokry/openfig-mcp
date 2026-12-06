@@ -11,6 +11,7 @@ import { Converter, variantStates } from './convert.mjs';
 import { idOf } from './util.mjs';
 import { ensureServer, stopAll, runningServers } from './processes.mjs';
 import { harnessBlueprint, HARNESS_DIR } from './harness.mjs';
+import { FigmaLink, isLink, parseFigmaLink } from './figma-link.mjs';
 import { findVerificationLeftovers, leftoversReport } from './cleanup.mjs';
 
 const PKG = createRequire(import.meta.url)('../package.json');
@@ -107,9 +108,10 @@ Typical workflow:
 7. Fonts: the export includes every design font found locally (fonts.css + assets/fonts). A missing font never blocks the work: it falls back to a system font. Keep going.
 8. BEFORE YOU MARK THE IMPLEMENTATION COMPLETE: remove everything you added only for verification. Keep a list of every file you create or edit as you work. After the final verification, remove from your own changes every data-figma-id (and similar) attribute and every comment that mentions Figma, delete the preview harness folder (.openfig-harness) if you made one, and stop any process you started yourself. Then call finish_verification with that list of files: it stops the servers the tool started and reports any attribute or Figma comment still in those files (it changes nothing). Remove the ones you added, leave anything that was already in the code before your work, and call it again until it reports clean. Never mark the work complete with verification attributes, Figma comments, a harness or servers left behind.
 9. When you finish, tell the user: the UI library defaults you overrode (component, property, library default → Figma value, file changed) and any missing fonts (the response lists them with where to put the files).
+Link mode (beta, the server was configured with a Figma link instead of .fig files): the server fetches the file itself at start (its own browser window signs in with single sign-on and runs Save local copy). While it's still fetching, tools say so: wait and call again. If a tool says the file could not be fetched, or that a sign-in window is waiting for the user, or that the configuration is wrong, tell the user exactly what it says and stop until they confirm; don't look for other .fig files or work around it. After they have fixed a problem, call reload_figma_link.
 Long responses: a response that ends with "… TRUNCATED: characters X–Y of Z shown" continues; call read_more with the cursor it gives (and again with each new cursor) until it says it is the end, or open the full response file it names. Don't assume a truncated response is complete.
 Optional: render_frame returns a PNG for a quick visual overview; not needed to implement a frame.
-Other tools: read_more, get_preview_harness, finish_verification, check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
+Other tools: read_more, reload_figma_link, get_preview_harness, finish_verification, check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
 
 const FINISH_NOTE = 'When the implementation matches (your last verification): remove the data-figma-id attributes and any Figma comments you added, delete the preview harness folder if you made one, then call finish_verification with the list of files you created or edited. It stops the servers started for verification and reports anything left; call it until it reports clean, before you mark the work complete.';
 
@@ -150,7 +152,29 @@ export function page({ id, text, file }, offset, max) {
 }
 
 export function createServer({ paths = [], cwd, maxChars } = {}) {
-  const ws = new Workspace({ paths, cwd });
+  // Link mode (beta): a Figma link (args or OPENFIG_MCP_FIGMA_URL) instead of .fig files. Never both.
+  const links = [...new Set([...paths.filter(isLink), ...(process.env.OPENFIG_MCP_FIGMA_URL ? [process.env.OPENFIG_MCP_FIGMA_URL] : [])])];
+  const figPaths = paths.filter(p => !isLink(p));
+  let link = null, configError = null;
+  if (links.length) {
+    if (figPaths.length) configError = `The server was given both a Figma link (${links[0]}) and .fig files (${figPaths.join(', ')}). Use one or the other: a Figma link, or .fig files.`;
+    else if (links.length > 1) configError = `The server was given several Figma links (${links.join(', ')}). Use one link per server.`;
+    else {
+      try {
+        link = new FigmaLink(parseFigmaLink(links[0]), {
+          origin: process.env.OPENFIG_MCP_TEST_ORIGIN || undefined, // tests: a local fake Figma
+          headless: process.env.OPENFIG_MCP_TEST_HEADLESS === '1',
+          log: m => process.stderr.write(`[openfig-mcp] ${m}
+`),
+        });
+      } catch (e) { configError = `The Figma link in the configuration can't be used: ${e.message}`; }
+    }
+    if (configError) process.stderr.write(`[openfig-mcp] ${configError}
+`);
+    else { link.start(); process.stderr.write(`[openfig-mcp] link mode (beta): fetching ${link.link.url}
+`); }
+  }
+  const ws = new Workspace({ paths: figPaths, cwd });
   /** The user's project folders: the client's workspace roots, else the working directory. */
   const projectDirs = () => (ws.roots.length ? ws.roots : [ws.cwd]);
   const limit = resolveMaxChars(maxChars);
@@ -169,7 +193,22 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     } catch { /* client without roots support */ }
   }
   /** Open the file the call refers to. With no file and several candidates, pick the one containing `frame`. */
+  /** Link mode: the fresh .fig once fetched, or an error telling the agent what to tell the user. */
+  async function linkFile(file) {
+    if (configError) throw new Error(`${configError}
+Tell the user and stop: the MCP configuration has to be fixed and the server restarted.`);
+    const f = file && String(file).trim();
+    if (f && f !== link.link.input && f !== link.link.url) {
+      if (isLink(f)) throw new Error(`This server works from ${link.link.url}. To use another Figma file, change the link in the MCP configuration and restart the server. Tell the user and stop.`);
+      throw new Error(`This server works from the Figma link ${link.link.url}, so it can't also open .fig files ("${f}"). Use one or the other. Tell the user and stop.`);
+    }
+    const status = await link.wait(+(process.env.OPENFIG_MCP_LINK_WAIT_MS || 150000));
+    if (status === 'ready') return link.path;
+    if (status === 'failed') throw new Error(link.failureMessage());
+    throw new Error(link.runningMessage());
+  }
   async function open(file, frame) {
+    if (link || configError) return FigFile.open(await linkFile(file));
     await refreshRoots();
     try { return await FigFile.open(ws.resolve(file)); }
     catch (e) {
@@ -198,7 +237,17 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     return { content: [{ type: 'text', text: page(r, offset, maxChars || limit) }] };
   }, { paged: true });
 
-  tool('list_fig_files', 'List the Figma .fig files available in the workspace (or passed on the command line).', {}, async () => {
+  tool('reload_figma_link', 'Link mode (beta): fetch the configured Figma link again (after the user fixed a problem, e.g. signed in or got access, or to get the latest version).', {}, async () => {
+    if (configError) throw new Error(`${configError}
+Tell the user and stop.`);
+    if (!link) throw new Error('The server is not in link mode (it was not configured with a Figma link).');
+    if (link.status !== 'running') link.start();
+    return text(`Fresh copy: ${await linkFile()}`);
+  });
+
+  tool('list_fig_files', 'List the Figma .fig files available in the workspace (or passed on the command line). In link mode: the fetched copy of the linked file.', {}, async () => {
+    if (link || configError) return text(`Link mode (beta): ${link?.link.url || ''}
+File: ${await linkFile()}`);
     await refreshRoots();
     const files = ws.discover();
     return text(files.length ? files.map(f => `- ${f}  (${(statSync(f).size / 1e6).toFixed(1)} MB)`).join('\n') : `No .fig files found under ${ws.searchDirs().join(', ')}`);
