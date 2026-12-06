@@ -24,7 +24,7 @@ export const findBrowser = () => process.env.CHROME_PATH || BROWSERS.find(exists
  * (single solid fill), border/shadow presence, opacity and, for text, color and typography.
  * Colors bound to variables are resolved in the layer's active modes.
  */
-function figmaStyle(doc, n, modes) {
+function figmaStyle(doc, n, modes, conv) {
   const visible = list => (list || []).filter(p => p.visible !== false && (p.opacity ?? 1) > 0);
   const color = p => {
     const c = doc.paintColor(p, modes);
@@ -35,7 +35,7 @@ function figmaStyle(doc, n, modes) {
   const est = doc.styleRef?.(n.styleIdForEffect);
   const fx = ((est?.effects?.length ? est.effects : n.effects) || []).filter(e => e.visible !== false);
   const st = { opacity: +(n.opacity ?? 1).toFixed(3) };
-  const strokeW = n.borderStrokeWeightsIndependent ? Math.max(n.borderTopWeight || 0, n.borderRightWeight || 0, n.borderBottomWeight || 0, n.borderLeftWeight || 0) : (n.strokeWeight || 0);
+  const strokeW = conv ? Math.max(...conv.strokeSides(n).sides) : n.borderStrokeWeightsIndependent ? Math.max(n.borderTopWeight || 0, n.borderRightWeight || 0, n.borderBottomWeight || 0, n.borderLeftWeight || 0) : (n.strokeWeight || 0);
   st.border = strokes.length && strokeW > 0 ? +strokeW.toFixed(2) : 0;
   st.shadow = fx.some(e => e.type === 'DROP_SHADOW');
   if (n.type === 'TEXT') {
@@ -72,7 +72,7 @@ function figmaBoxes(doc, node, ctx) {
       const isRoot = n === root;
       const x = isRoot ? 0 : ox + (t.m02 || 0), y = isRoot ? 0 : oy + (t.m12 || 0);
       const rot = rotated || (!isRoot && (Math.abs(t.m01 || 0) > 1e-3 || Math.abs(t.m10 || 0) > 1e-3 || (t.m00 ?? 1) < 0 || (t.m11 ?? 1) < 0));
-      boxes.set(n._fid, { x, y, w: n.size?.x || 0, h: n.size?.y || 0, type: n.type, name: n.name, rotated: rot, text: n.type === 'TEXT' ? n.textData?.characters : undefined, style: figmaStyle(doc, n, modes) });
+      boxes.set(n._fid, { x, y, w: n.size?.x || 0, h: n.size?.y || 0, type: n.type, name: n.name, rotated: rot, text: n.type === 'TEXT' ? n.textData?.characters : undefined, style: figmaStyle(doc, n, modes, conv) });
       for (const c of doc.deck.getChildren(gid(n.guid))) walk(c, x, y, rot, modes);
     };
     walk(root, 0, 0, false, ctx?.modes || new Map());
@@ -87,8 +87,10 @@ function figmaBoxes(doc, node, ctx) {
  * @param opts.selector   CSS selector of the element that represents the frame (default: [data-figma-id=<frame id>], else body's first element)
  * @param opts.tolerance  px (default 0.5)
  * @param opts.outDir     where to write screenshots and the diff image
+ * @param opts.steps      actions run after load, before comparing, to reach the state the frame shows
+ *                        (see runSteps): [{ action: 'click', selector: '#star' }, { action: 'hover', text: 'Save' }]
  */
-export async function verifyImplementation(fig, ref, target, { selector, tolerance = 0.5, outDir, waitMs = 0 } = {}) {
+export async function verifyImplementation(fig, ref, target, { selector, tolerance = 0.5, outDir, waitMs = 0, steps = [] } = {}) {
   const { chromium } = await import('playwright-core');
   const { PNG } = await import('pngjs');
   const ssimMod = await import('ssim.js');
@@ -105,6 +107,7 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
     await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
     await page.evaluate(() => document.fonts?.ready);
     if (waitMs) await page.waitForTimeout(waitMs);
+    const stepsRun = await runSteps(page, steps);
     const sel = selector || (frameId && await page.$(`[data-figma-id="${frameId}"]`) ? `[data-figma-id="${frameId}"]` : (frameId && await page.$(`[data-id="${frameId}"]`) ? `[data-id="${frameId}"]` : 'body > *'));
     const rootEl = await page.$(sel);
     if (!rootEl) throw new Error(`No element matches "${sel}" on ${url}`);
@@ -184,12 +187,46 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
     }
     const tagged = dom.els.filter(e => expected.has(e.id)).length;
     return {
-      url, selector: sel, frame: { id: frameId || ref, name: node.name, size: [node.size.x, node.size.y] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
+      url, selector: sel, steps: stepsRun, frame: { id: frameId || ref, name: node.name, size: [node.size.x, node.size.y] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
       geometry: { tagged, compared: matched, withinTolerance: within, tolerance, deviations },
       styles: { compared: styled, deviations: styleDiffs },
       missingText, pixels: { similarity, differingPct: +(100 * bad / (design.width * design.height)).toFixed(2) }, files,
     };
   } finally { await browser.close(); }
+}
+
+/**
+ * Run the steps that bring the page to the state the frame shows (a toggle on, a star filled, a menu open).
+ * Each step: { action: 'click' | 'dblclick' | 'hover' | 'focus' | 'fill' | 'press' | 'check' | 'uncheck' | 'wait',
+ *   selector?: CSS selector, text?: visible text (used when there is no selector), nth?: which match (default 0),
+ *   value?: for fill, key?: for press (e.g. "Enter"; without a target it goes to the page), ms?: for wait }.
+ * A step that finds nothing fails with its number and target. Returns the steps as run (for the report).
+ */
+export async function runSteps(page, steps = []) {
+  const done = [];
+  for (const [i, s] of steps.entries()) {
+    const what = s.selector ? `"${s.selector}"` : s.text ? `text "${s.text}"` : 'the page';
+    const label = `step ${i + 1} (${s.action}${s.selector || s.text ? ` ${what}` : ''})`;
+    if (s.action === 'wait') { await page.waitForTimeout(s.ms ?? 300); done.push(`wait ${s.ms ?? 300}ms`); continue; }
+    if (s.action === 'press' && !s.selector && !s.text) { await page.keyboard.press(s.key || 'Enter'); await page.waitForTimeout(150); done.push(`press ${s.key || 'Enter'}`); continue; }
+    if (!s.selector && !s.text) throw new Error(`${label}: give a selector or text to act on.`);
+    const loc = (s.selector ? page.locator(s.selector) : page.getByText(s.text, { exact: false })).nth(s.nth ?? 0);
+    try {
+      await loc.waitFor({ state: 'attached', timeout: 5000 });
+      if (s.action === 'click') await loc.click({ timeout: 5000 });
+      else if (s.action === 'dblclick') await loc.dblclick({ timeout: 5000 });
+      else if (s.action === 'hover') await loc.hover({ timeout: 5000 });
+      else if (s.action === 'focus') await loc.focus({ timeout: 5000 });
+      else if (s.action === 'fill') await loc.fill(String(s.value ?? ''), { timeout: 5000 });
+      else if (s.action === 'press') await loc.press(s.key || 'Enter', { timeout: 5000 });
+      else if (s.action === 'check') await loc.check({ timeout: 5000 });
+      else if (s.action === 'uncheck') await loc.uncheck({ timeout: 5000 });
+      else throw new Error(`unknown action "${s.action}"`);
+    } catch (e) { throw new Error(`${label} failed: ${String(e.message).split('\n')[0]}`); }
+    await page.waitForTimeout(150); // let transitions/state updates settle
+    done.push(`${s.action} ${what}${s.action === 'fill' ? ` = "${s.value ?? ''}"` : s.action === 'press' ? ` ${s.key || 'Enter'}` : ''}`);
+  }
+  return done;
 }
 
 const parseColor = v => {
@@ -246,6 +283,7 @@ export function styleDiff(f, p, tolerance = 0.5) {
 /** Human/agent-readable report. */
 export function verifyReport(r) {
   const L = [`# Verification of "${r.frame.name}" (${r.frame.id}) against ${r.url}`, ''];
+  if (r.steps?.length) L.push(`- Compared after: ${r.steps.join(' → ')}`);
   L.push(`- Frame size: Figma ${r.frame.size.map(v => +v.toFixed(2)).join('×')}, page ${r.page.size.join('×')} ${r.page.sizeOk ? '✓' : '✗'}`);
   L.push(`- Elements tagged with data-figma-id: ${r.geometry.tagged}${r.geometry.tagged ? '' : ' — tag your elements with the Figma ids (data-figma-id="…", see spec.json / data-id in the export) so they can be checked'}`);
   L.push(`- Geometry: ${r.geometry.withinTolerance}/${r.geometry.compared} within ${r.geometry.tolerance}px of Figma`);
