@@ -50,8 +50,11 @@ test('component properties: text, instance swap and boolean values are applied',
     assert.doesNotMatch(html, />Button</, 'default "Button" labels must be replaced by the property values');
     // the close button's icon is swapped to "X" (default is a star)
     assert.match(html, /src="assets\/x\.svg"[^>]*data-name="X"|data-name="X"[^>]*src="assets\/x\.svg"|alt="X"/);
+    // a checkbox is a box (its own fill and border, styleable per state) around its check mark, not one image
+    assert.doesNotMatch(html, /src="assets\/checkbox[^"]*\.svg"/);
+    assert.ok((html.match(/src="assets\/check\.svg"/g) || []).length >= 9, 'the check marks are SVGs inside the checkboxes');
     // identical icons share one file
-    assert.equal(readdirSync(join(out, 'assets')).filter(n => /^checkbox(-\d+)?\.svg$/.test(n)).length, 2); // default + disabled state
+    assert.equal(readdirSync(join(out, 'assets')).filter(n => /^check(-\d+)?\.svg$/.test(n)).length, 2); // default + disabled state
     // every var() used is defined, nothing defined twice in :root
     const tokens = readFileSync(join(out, 'tokens.css'), 'utf8'), css = readFileSync(join(out, 'styles.css'), 'utf8');
     const defined = new Set([...tokens.matchAll(/^\s*(--[\w-]+)\s*:/gm)].map(m => m[1]));
@@ -138,7 +141,7 @@ test('property values stored only in varValue (value: {}) are read', async () =>
 test('CSS: min/max size, vertical trim, NaN-free derived sizes', async () => {
   const { Converter } = await import('../src/convert.mjs');
   const conv = Object.create(Converter.prototype);
-  conv.pinTextBoxes = false;
+  conv.textSizing = 'fluid';
   const box = conv.boxCss({ type: 'FRAME', size: { x: 39, y: 80 }, stackMode: 'HORIZONTAL', stackCounterSizing: 'RESIZE_TO_FIT_WITH_IMPLICIT_SIZE', minSize: { value: { x: 0, y: 80 } } }, null, true, []);
   assert.equal(box['min-height'], '80px');
   assert.equal(box['min-width'], undefined);
@@ -223,6 +226,24 @@ test('verify_implementation lists UI-library style overrides (square, shadow-les
     assert.deepEqual(body.diffs.map(d => d[0]).sort(), ['border', 'border-radius', 'shadow']);
     assert.match(verifyReport(r), /never by editing node_modules/);
   } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test('text width from Figma\'s glyph layout, and the icons inside instances named even without an Icon property', { skip }, async () => {
+  const f = await open();
+  const r = await f.getFrame('227:18235', { write: false, render: false });
+  const all = []; const walk = s => { all.push(s); (s.children || []).forEach(walk); }; walk(r.spec);
+  // a heading in a box that fills its column: the box is wider than the text
+  const heading = all.find(s => s.type === 'TEXT' && s.text === 'Would you like to upgrade?');
+  assert.deepEqual(heading.textInk, { x: 0, width: 301.31, lines: 1 });
+  for (const s of all.filter(s => s.textInk)) assert.ok(s.textInk.width > 0 && s.textInk.lines >= 1, s.id);
+  // the dialog's close button is an Icon Button whose icon is set to "X"
+  assert.match(r.summary, /- Dialog Body ×1 — Type=Card — icons: Icon Button \(X\)/);
+  assert.match(r.summary, /- Tag ×\d+ — .* — icons: X/);
+  // icons are icon-sized SVGs by their component name: a checkbox lists its check mark, not itself
+  assert.match(r.summary, /- Checkbox Field ×\d+ — .* — icons: Check$/m);
+  assert.doesNotMatch(r.summary, /icons: [^\n]*\b(Checkbox|Vector|Line|Frame)\b/);
+  const body = all.find(s => s.component?.name === 'Dialog Body');
+  assert.deepEqual(body.component.icons, ['Icon Button (X)']);
 });
 
 test('Google Fonts links only for families that are on Google Fonts', async () => {

@@ -35,7 +35,7 @@ after(async () => { await client?.close(); if (out) rmSync(out, { recursive: tru
 test('exposes all tools and the implement_frame prompt', { skip }, async () => {
   const { tools } = await client.listTools();
   const names = tools.map(t => t.name).sort();
-  assert.deepEqual(names, ['check_fonts', 'export_svg', 'finish_verification', 'verify_implementation', 'get_component', 'get_design_tokens', 'get_frame', 'get_preview_harness', 'get_prototype_flows', 'read_more', 'reload_figma_link', 'list_components', 'list_fig_files', 'list_frames', 'render_frame', 'search_nodes'].sort());
+  assert.deepEqual(names, ['check_fonts', 'export_svg', 'finish_verification', 'verify_implementation', 'get_component', 'get_design_tokens', 'get_frame', 'get_outline', 'get_preview_harness', 'get_prototype_flows', 'read_more', 'reload_figma_link', 'list_components', 'list_fig_files', 'list_frames', 'render_frame', 'search_nodes'].sort());
   const { prompts } = await client.listPrompts();
   assert.ok(prompts.some(p => p.name === 'implement_frame'));
 });
@@ -62,6 +62,17 @@ test('get_frame returns summary + html/css and writes the export folder', { skip
   const spec = JSON.parse(readFileSync(join(out, 'frame', 'spec.json'), 'utf8'));
   assert.ok(spec.stats.nodes > 0);
   assert.ok(r.text.length < 60000, 'response respects the default budget');
+});
+
+test('get_outline: one line per layer with size, position and text; depth limits it', { skip }, async () => {
+  const full = await call('get_outline', { frame: frameId });
+  const lines = full.text.split('\n').slice(1);
+  assert.match(lines[0], new RegExp(`^${frameId}  frame  ".*"  [\\d.]+×[\\d.]+ @0,0`));
+  assert.ok(lines.some(l => /^\s+\S+  text  ".*"  [\d.]+×[\d.]+ @[-\d.]+,[-\d.]+.*  ".*"/.test(l)), 'text layers show their text');
+  const top = await call('get_outline', { frame: frameId, depth: 1 });
+  assert.ok(top.text.split('\n').length < lines.length);
+  assert.match(top.text, /deeper layer\(s\) not shown/);
+  assert.ok(top.text.split('\n').slice(1).filter(l => !/^…/.test(l)).every(l => /^(\S|  \S)/.test(l)), 'nothing deeper than depth 1');
 });
 
 test('get_frame accepts a Figma URL', { skip }, async () => {

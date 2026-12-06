@@ -90,6 +90,33 @@ test('Figma variables: modes become CSS custom properties, paints and radii refe
   assert.ok(conv.tokens.usedVars.has('--theme-color-surface'));
 });
 
+test('per-side stroke weights: bound variables win over stored copies; no stored side means the uniform weight (never outline: 0px)', async () => {
+  const f = await FigFile.open(fx('clip-test.fig'));
+  const doc = withVariables(f.doc);
+  const conv = new Converter(doc);
+  const frame = doc.node('1:2');
+  const stroke = [{ type: 'SOLID', color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 1, visible: true }];
+  const bind = field => ({ variableField: field, variableData: { value: { alias: { guid: { sessionID: 900, localID: 4 } } }, dataType: 'ALIAS' } }); // radius/md = 8
+  const base = { ...frame, strokePaints: stroke, strokeWeight: 1, strokeAlign: 'INSIDE', borderStrokeWeightsIndependent: true };
+  // every side bound to the variable, the stored copies 0 (what the table showed): 8px, like Figma and the preview
+  const allBound = conv.styleCss({ ...base, borderTopWeight: 0, borderRightWeight: 0, borderBottomWeight: 0, borderLeftWeight: 0,
+    variableConsumptionMap: { entries: ['BORDER_TOP_WEIGHT', 'BORDER_RIGHT_WEIGHT', 'BORDER_BOTTOM_WEIGHT', 'BORDER_LEFT_WEIGHT'].map(bind) } });
+  assert.equal(allBound.outline, '8px solid #000000');
+  // independent, but no side stored: the uniform weight
+  assert.equal(conv.styleCss(base).outline, '1px solid #000000');
+  // only the top bound (8), the rest stored as 0: a top-only stroke
+  const top = conv.styleCss({ ...base, borderTopWeight: 0, borderRightWeight: 0, borderBottomWeight: 0, borderLeftWeight: 0, variableConsumptionMap: { entries: [bind('BORDER_TOP_WEIGHT')] } });
+  assert.equal(top.outline, undefined);
+  assert.match(top['box-shadow'], /inset 0 8px 0 0 #000000/);
+  // every side stored as 0 but Figma stored the stroke's outline (it draws it): the uniform weight
+  const zeros = { ...base, borderTopWeight: 0, borderRightWeight: 0, borderBottomWeight: 0, borderLeftWeight: 0 };
+  assert.equal(conv.styleCss({ ...zeros, strokeGeometry: [{ commandsBlob: 0 }] }).outline, '1px solid #000000');
+  // all sides really 0 and nothing drawn: no stroke at all
+  const none = conv.styleCss({ ...zeros, strokeGeometry: [] });
+  assert.equal(none.outline, undefined);
+  assert.equal(none['box-shadow'], undefined);
+});
+
 test('linear gradient angle and stops follow the paint transform', () => {
   const conv = new Converter({ styleRef: () => null, doc: null });
   // identity transform = left→right gradient
@@ -250,4 +277,84 @@ test('verify style check: library defaults that differ from Figma are listed, ma
   assert.deepEqual(styleDiff(t, pt).map(d => d[0]).sort(), ['color', 'font-size', 'font-weight', 'letter-spacing', 'line-height'].sort());
   // images carry their own shape and paint
   assert.deepEqual(styleDiff(figma, { ...lib, media: true }), []);
+});
+
+test('verify steps: click, hover, fill and press reach the state to compare; a step that finds nothing fails clearly', { skip: !(await import('../src/verify.mjs')).findBrowser() && 'no Chrome/Edge' }, async () => {
+  const { runSteps, findBrowser } = await import('../src/verify.mjs');
+  const { chromium } = await import('playwright-core');
+  const dir = mkdtempSync(join(tmpdir(), 'openfig-steps-'));
+  const page = join(dir, 'p.html');
+  (await import('fs')).writeFileSync(page, `<!doctype html><body>
+    <button id="star" aria-pressed="false" onclick="this.setAttribute('aria-pressed', this.getAttribute('aria-pressed') === 'true' ? 'false' : 'true')">☆ Star</button>
+    <div id="tip" onmouseenter="document.body.dataset.hovered = 'yes'">Hover me</div>
+    <input id="q" onkeydown="if (event.key === 'Enter') document.body.dataset.searched = this.value">
+  </body>`);
+  const browser = await chromium.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    const p = await browser.newPage();
+    await p.goto((await import('url')).pathToFileURL(page).href);
+    const done = await runSteps(p, [
+      { action: 'click', selector: '#star' },
+      { action: 'hover', text: 'Hover me' },
+      { action: 'fill', selector: '#q', value: 'shoes' },
+      { action: 'press', selector: '#q', key: 'Enter' },
+      { action: 'wait', ms: 10 },
+    ]);
+    assert.deepEqual(done, ['click "#star"', 'hover text "Hover me"', 'fill "#q" = "shoes"', 'press "#q" Enter', 'wait 10ms']);
+    assert.equal(await p.getAttribute('#star', 'aria-pressed'), 'true');
+    assert.equal(await p.evaluate(() => document.body.dataset.hovered), 'yes');
+    assert.equal(await p.evaluate(() => document.body.dataset.searched), 'shoes');
+    await assert.rejects(runSteps(p, [{ action: 'click', selector: '#star' }, { action: 'click', selector: '#nope' }]), /^Error: step 2 \(click "#nope"\) failed: /);
+    await assert.rejects(runSteps(p, [{ action: 'click' }]), /step 1 \(click\): give a selector or text/);
+  } finally { await browser.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('small controls stay boxes around their icons; plain icons stay one image', () => {
+  const conv = new Converter({ styleRef: () => null, doc: null, resolveVariable: () => null });
+  const fill = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1, a: 1 }, opacity: 1, visible: true }];
+  const vector = { type: 'VECTOR', size: { x: 12, y: 12 } };
+  const box = (over = {}) => ({ type: 'FRAME', size: { x: 32, y: 32 }, ...over });
+  // its own fill (a round arrow button), stroke or shadow
+  assert.equal(conv.isControl(box({ fillPaints: fill }), [vector]), true);
+  assert.equal(conv.isControl(box({ strokePaints: fill, strokeWeight: 1 }), [vector]), true);
+  assert.equal(conv.isControl(box({ effects: [{ type: 'DROP_SHADOW', visible: true }] }), [vector]), true);
+  // auto layout with two things (a row of icons); one thing is just a wrapper
+  assert.equal(conv.isControl(box({ stackMode: 'HORIZONTAL' }), [vector, vector]), true);
+  assert.equal(conv.isControl(box({ stackMode: 'HORIZONTAL' }), [vector]), false);
+  // a filled circle covering a group, with a logo on top (social button)
+  const circle = { type: 'ELLIPSE', size: { x: 32, y: 32 }, fillPaints: fill };
+  assert.equal(conv.isControl({ type: 'GROUP', size: { x: 32, y: 32 } }, [circle, vector]), true);
+  // the same drawing inside a component (an "info" icon) stays one icon
+  assert.equal(conv.isControl({ type: 'SYMBOL', size: { x: 32, y: 32 } }, [circle, vector]), false);
+  // invisible / transparent paint doesn't count; plain vectors are an icon
+  assert.equal(conv.isControl(box({ fillPaints: [{ ...fill[0], visible: false }, { ...fill[0], color: { r: 0, g: 0, b: 0, a: 0 } }] }), [vector]), false);
+  assert.equal(conv.isControl(box(), [vector, vector]), false);
+});
+
+test('buttons: elements that do something and look like one, whatever they are called', () => {
+  const at = (s, w, h) => Object.defineProperty(s, '_fig', { value: { x: 0, y: 0, w, h }, enumerable: false });
+  const text = (t) => at({ id: `t${t.length}`, name: t, type: 'TEXT', text: t, box: {}, style: {} }, 60, 20);
+  const icon = at({ id: 'i', name: 'heart', type: 'FRAME', asset: 'assets/heart.svg', assetKind: 'svg', box: {}, style: {} }, 20, 20);
+  const node = (name, kids, extra = {}, size = [120, 40]) => at({ id: name, name, type: 'INSTANCE', box: {}, style: {}, children: kids, ...extra }, ...size);
+  const tags = html => [...html.matchAll(/<(button|div) [^>]*data-name="([^"]+)"/g)].map(m => `${m[1]}:${m[2]}`);
+  const click = [{ trigger: 'ON_CLICK', action: 'NAVIGATE', target: { id: '9:9', name: 'Next' } }];
+  // a "Like" toggle: no "button" in its name, but clicking it does something
+  assert.deepEqual(tags(toHtml(node('Like', [icon], { component: { name: 'Like' }, interactions: click })).html), ['button:Like']);
+  // a hover state (from Figma interactions or variant naming) makes a small labelled component a button
+  const states = [{ component: 'Chip', from: { State: 'Default' }, to: { State: 'Hover' }, pseudo: [':hover'], changes: {} }];
+  assert.deepEqual(tags(toHtml(node('Chip', [text('Filter')], { component: { name: 'Chip', variant: { State: 'Default' } } }), { states }).html), ['button:Chip']);
+  // the name alone still counts for a button-shaped component
+  assert.deepEqual(tags(toHtml(node('Primary', [text('Save')], { component: { name: 'Primary Button' } })).html), ['button:Primary']);
+  // a "CTA banner" (large, with an image and a paragraph) is not a button, even if clickable
+  const image = at({ id: 'img', name: 'photo', type: 'RECTANGLE', image: { src: 'a.png', fit: 'cover' }, box: {}, style: {} }, 400, 300);
+  const banner = node('CTA banner', [image, text('Summer sale: everything you need for the beach, now 50% off')], { component: { name: 'CTA banner' }, interactions: click }, [1200, 400]);
+  assert.deepEqual(tags(toHtml(banner).html), ['div:CTA banner']);
+  // a card holding a clickable control is not itself the button: the control is
+  const card = node('Card', [text('Shoes'), node('Buy', [text('Buy')], { interactions: click }, [80, 32])], { interactions: click }, [300, 70]);
+  assert.deepEqual(tags(toHtml(card).html), ['div:Card', 'button:Buy']);
+  // nothing inside a button becomes a button (a <button> can't contain another)
+  const base = node('_Button base', [text('Go')], { component: { name: '_Button base' } });
+  assert.deepEqual(tags(toHtml(node('Button', [base], { component: { name: 'Button' }, interactions: click })).html), ['button:Button', 'div:_Button base']);
+  // plain names without behaviour stay divs
+  assert.deepEqual(tags(toHtml(node('Frame 14', [text('Shop Now')])).html), ['div:Frame 14']);
 });
