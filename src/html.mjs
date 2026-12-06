@@ -13,6 +13,29 @@ export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote =
   const classes = new Map(); // css text -> class
   const used = new Set();
   const comments = new Map();
+  // ---- which elements are buttons: they do something and look like one (not what they are called)
+  // component variants with pointer states (:hover, :active, :focus…) from Figma interactions or variant naming
+  const pointerVariants = new Set(states.filter(st => (st.pseudo || []).some(p => /^:(hover|active|focus)/.test(p))).map(st => `${st.component}|${attrSel(st.from)}`));
+  const clickable = s => (s.interactions || []).some(i => /^ON_(CLICK|PRESS|MOUSE_DOWN|MOUSE_UP)$/.test(i.trigger) && i.action !== 'NONE');
+  const pointer = s => !!s.component && pointerVariants.has(`${s.component.name}|${attrSel(s.component.variant)}`);
+  /** Small, and holding only a short label and/or icons: no images, long text or other controls inside. */
+  const buttonShaped = s => {
+    const f = s._fig;
+    if (!s.children?.length || (f && (f.h > 80 || f.w > 480))) return false;
+    let texts = 0, ok = true;
+    const walk = c => {
+      for (const k of c.children || []) {
+        if (k.image || (k.asset && k.assetKind !== 'svg')) ok = false;
+        if (k.type === 'TEXT' && (++texts > 2 || (k.text || '').length > 40)) ok = false;
+        if (clickable(k) || pointer(k)) ok = false;
+        if (ok) walk(k);
+      }
+    };
+    walk(s);
+    return ok;
+  };
+  let inButton = false;
+  const isButton = s => s.type !== 'TEXT' && !s.asset && buttonShaped(s) && (clickable(s) || pointer(s) || (!!s.component && /button|btn/i.test(s.component.name)));
   function classFor(spec) {
     const body = decl(spec.style).join('; ');
     if (!body) return null;
@@ -62,20 +85,30 @@ export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote =
     if (s.asset) return `${pad}<img src="${s.asset}" alt="${esc(s.component?.name || s.name)}" ${at}>`;
     if (s.image) return `${pad}<img src="${s.image.src}" alt="${esc(s.image.alt || s.name)}" ${at.replace(/style="/, `style="object-fit: ${s.image.fit}; `)}>`;
     if (s.type === 'TEXT') {
-      const content = s.runs ? s.runs.map(r => r.css && Object.keys(r.css).length ? `<span style="${esc(inline(r.css))}">${esc(r.text)}</span>` : esc(r.text)).join('') : esc(s.text);
+      // a run with a link becomes <a href> (Figma links part of a text: an email, "Terms", "Sign up")
+      const run = r => {
+        const st = inline(r.css), link = r.css?.['/* link */'];
+        const style = st ? ` style="${esc(st)}"` : '';
+        return link && !s.href ? `<a href="${esc(link)}"${style}>${esc(r.text)}</a>` : style ? `<span${style}>${esc(r.text)}</span>` : esc(r.text);
+      };
+      const content = s.runs ? s.runs.map(run).join('') : esc(s.text);
       const tag = s.href ? 'a' : 'p';
       const href = s.href ? ` href="${esc(s.href)}"` : '';
       const inner = s.style?.display === 'flex' ? `<span>${content}</span>` : content;
       return `${pad}<${tag}${href} ${at}>${inner}</${tag}>`;
     }
-    const isButton = s.component && /button|btn|cta/i.test(s.component.name) && !(s.children || []).some(c => c.component && /button|btn/i.test(c.component.name));
-    const tag = isButton ? 'button' : 'div';
+    // nothing inside a button is a button (a <button> can't contain another)
+    const tag = !inButton && isButton(s) ? 'button' : 'div';
     if (!s.children?.length) return `${pad}<${tag} ${at}></${tag}>`;
     if (depth >= maxDepth) {
       const count = countNodes(s) - 1;
       return `${pad}<${tag} ${at}>${collapsedNote ? `<!-- ${count} nested nodes omitted: call get_frame with frame="${s.id}" -->` : ''}</${tag}>`;
     }
-    return `${pad}<${tag} ${at}>\n${s.children.map(c => render(c, depth + 1, indent + 1)).join('\n')}\n${pad}</${tag}>`;
+    const outer = inButton;
+    if (tag === 'button') inButton = true;
+    const inner = s.children.map(c => render(c, depth + 1, indent + 1)).join('\n');
+    inButton = outer;
+    return `${pad}<${tag} ${at}>\n${inner}\n${pad}</${tag}>`;
   }
   const html = render(spec, 0, 0);
   const css = [];

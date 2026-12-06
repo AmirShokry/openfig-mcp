@@ -353,8 +353,10 @@ export class SvgRenderer {
    */
   strokes(n) {
     const paints = visiblePaints(n.strokePaints);
-    const sw = n.strokeWeight ?? 0;
-    const hasIndependent = n.borderStrokeWeightsIndependent && ['borderTopWeight', 'borderRightWeight', 'borderBottomWeight', 'borderLeftWeight'].some(k => n[k] > 0);
+    // weights as Figma draws them (bound variables over the stored copies; see Converter.strokeSides)
+    const ss = this.conv?.strokeSides ? this.conv.strokeSides(n) : { sides: ['Top', 'Right', 'Bottom', 'Left'].map(k => n[`border${k}Weight`] || 0), all: n.strokeWeight ?? 0 };
+    const sw = n.borderStrokeWeightsIndependent ? Math.max(...ss.sides) : ss.all;
+    const hasIndependent = n.borderStrokeWeightsIndependent && ss.sides.some(v => v > 0);
     if (!paints.length || (!(sw > 0) && !hasIndependent)) return '';
     const w = n.size?.x || 0, h = n.size?.y || 0;
     const align = n.strokeAlign || 'CENTER';
@@ -367,7 +369,7 @@ export class SvgRenderer {
       for (const p of paints) body += this.paintPath(d, p, w, h, rule);
     } else if (hasIndependent) {
       // per-side borders (inside aligned)
-      const t = n.borderTopWeight || 0, r = n.borderRightWeight || 0, b = n.borderBottomWeight || 0, l = n.borderLeftWeight || 0;
+      const [t, r, b, l] = ss.sides;
       const d = [t && `M0 0H${n3(w)}V${n3(t)}H0Z`, b && `M0 ${n3(h - b)}H${n3(w)}V${n3(h)}H0Z`, l && `M0 0H${n3(l)}V${n3(h)}H0Z`, r && `M${n3(w - r)} 0H${n3(w)}V${n3(h)}H${n3(w - r)}Z`].filter(Boolean).join('');
       for (const p of paints) body += this.paintPath(d, p, w, h);
       const cid = this.id('c');

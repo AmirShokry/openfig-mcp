@@ -69,17 +69,22 @@ function alignToFigma(parent, children) {
 }
 
 /**
- * For a rotated or flipped layer: its axis-aligned bounding box in the parent ({ x, y, w, h }), the
- * matrix that draws the layer inside that box, and padding for zero-width lines. null when upright.
+ * For a rotated or flipped layer, or a zero-width line: its axis-aligned bounding box in the parent
+ * ({ x, y, w, h }), the matrix that draws the layer inside that box, and padding around a zero-width
+ * line so its stroke has room to be drawn. null for an upright layer with an area.
  */
 export function rotatedBox(n) {
-  const t = n.transform;
-  if (!t || (Math.abs(t.m01) < 1e-3 && Math.abs(t.m10) < 1e-3 && t.m00 > 0 && t.m11 > 0)) return null;
+  const t = n.transform || { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
   const w = fin(n.size?.x), h = fin(n.size?.y);
+  const upright = Math.abs(t.m01) < 1e-3 && Math.abs(t.m10) < 1e-3 && t.m00 > 0 && t.m11 > 0;
+  if (upright && w >= 1 && h >= 1) return null;
   const pts = [[0, 0], [w, 0], [0, h], [w, h]].map(([x, y]) => [t.m00 * x + t.m01 * y, t.m10 * x + t.m11 * y]);
   const x0 = Math.min(...pts.map(p => p[0])), y0 = Math.min(...pts.map(p => p[1]));
   const bw = Math.max(...pts.map(p => p[0])) - x0, bh = Math.max(...pts.map(p => p[1])) - y0;
-  const stroke = Math.ceil(Math.max(1, n.strokeWeight || 0) / 2);
+  if (upright && bw >= 1 && bh >= 1) return null;
+  // a centered stroke reaches half its weight either side of the line; inside/outside, its whole weight on one side
+  const weight = Math.max(1, n.strokeWeight || 0);
+  const stroke = Math.ceil(n.strokeAlign === 'CENTER' ? weight / 2 : weight);
   const pad = { w: bw < 1 ? stroke : 0, h: bh < 1 ? stroke : 0 };
   return { x: fin(t.m02) + x0, y: fin(t.m12) + y0, w: bw, h: bh, pad,
     matrix: { m00: t.m00, m01: t.m01, m02: pad.w - x0, m10: t.m10, m11: t.m11, m12: pad.h - y0 } };
@@ -205,7 +210,7 @@ export class Converter {
     this.iconMaxSize = opts.iconMaxSize ?? 64;
     // 'exact' (default): text boxes get the size Figma measured, so the layout matches the file whatever
     // font the browser has. 'fluid': hug-sized text is left to the browser (needs the design's fonts).
-    this.pinTextBoxes = opts.textSizing ? opts.textSizing !== 'fluid' : opts.pinTextBoxes ?? true;
+    this.textSizing = opts.textSizing === 'fluid' ? 'fluid' : 'exact'; // exact: text boxes get the size Figma measured
   }
 
   // ---- overrides & component properties
@@ -335,7 +340,7 @@ export class Converter {
     }
     if (n.type === 'TEXT') { hugW = n.textAutoResize === 'WIDTH_AND_HEIGHT'; hugH = n.textAutoResize === 'WIDTH_AND_HEIGHT' || n.textAutoResize === 'HEIGHT'; }
     // exact text sizing: the box Figma measured (font-independent layout); the hug intent is kept as a note
-    if (n.type === 'TEXT' && this.pinTextBoxes && (hugW || hugH)) {
+    if (n.type === 'TEXT' && this.textSizing === 'exact' && (hugW || hugH)) {
       css['/* sizing */'] = hugW ? 'hugs its text in Figma (width and height set to the size Figma measured)' : 'height hugs its text in Figma (set to the height Figma measured)';
       hugW = false; hugH = false;
     }
@@ -383,8 +388,22 @@ export class Converter {
       const between = /^SPACE_/.test(n.stackPrimaryAlignItems || '');
       if (sp > 0 && !between) css.gap = cm.STACK_SPACING || `${r2(sp)}px`;
       if (n.stackWrap === 'WRAP') { css['flex-wrap'] = 'wrap'; if (n.stackCounterSpacing) css['row-gap'] = cm.STACK_COUNTER_SPACING || `${r2(n.stackCounterSpacing)}px`; }
-      const pl = n.stackHorizontalPadding ?? 0, pt = n.stackVerticalPadding ?? 0, pr = n.stackPaddingRight ?? pl, pb = n.stackPaddingBottom ?? pt;
-      if (pt || pr || pb || pl) css.padding = [cm.STACK_PADDING_TOP || `${r2(pt)}px`, cm.STACK_PADDING_RIGHT || `${r2(pr)}px`, cm.STACK_PADDING_BOTTOM || `${r2(pb)}px`, cm.STACK_PADDING_LEFT || `${r2(pl)}px`].join(' ');
+      let pl = n.stackHorizontalPadding ?? 0, pt = n.stackVerticalPadding ?? 0, pr = n.stackPaddingRight ?? pl, pb = n.stackPaddingBottom ?? pt;
+      // Padding larger than the box (e.g. a desktop frame's padding kept on a narrow mobile copy): Figma keeps
+      // the size and places the content as if the padding fitted; CSS would grow the box to the padding. Shrink
+      // the padding to the box, keeping the content where Figma puts it (centered content: its center).
+      const fit = (size, a, b, align) => {
+        if (a + b <= size + 0.01) return null;
+        const start = align === 'CENTER' ? (size + a - b) / 2 : align === 'MAX' ? size - Math.min(b, size) : Math.min(a, size);
+        const a2 = Math.max(0, Math.min(size, start));
+        return [a2, size - a2];
+      };
+      const H = n.stackMode === 'HORIZONTAL';
+      const fx = fit(w, pl, pr, H ? n.stackPrimaryAlignItems : n.stackCounterAlignItems), fy = fit(h, pt, pb, H ? n.stackCounterAlignItems : n.stackPrimaryAlignItems);
+      if (fx) { [pl, pr] = fx; css['/* padding */'] = `Figma's padding is larger than the frame; reduced so the content lands where Figma puts it`; }
+      if (fy) { [pt, pb] = fy; css['/* padding */'] = `Figma's padding is larger than the frame; reduced so the content lands where Figma puts it`; }
+      const tok = (k, v, fitted) => (!fitted && cm[k]) || `${r2(v)}px`;
+      if (pt || pr || pb || pl) css.padding = [tok('STACK_PADDING_TOP', pt, fy), tok('STACK_PADDING_RIGHT', pr, fx), tok('STACK_PADDING_BOTTOM', pb, fy), tok('STACK_PADDING_LEFT', pl, fx)].join(' ');
       const jc = { MIN: null, CENTER: 'center', MAX: 'flex-end', SPACE_EVENLY: 'space-between', SPACE_BETWEEN: 'space-between', SPACE_AROUND: 'space-around', SPACE_EVENLY_CSS: 'space-evenly' }[n.stackPrimaryAlignItems];
       const ai = { MIN: 'flex-start', CENTER: 'center', MAX: 'flex-end', BASELINE: 'baseline' }[n.stackCounterAlignItems || 'MIN'];
       if (jc) css['justify-content'] = jc;
@@ -413,27 +432,30 @@ export class Converter {
       if (align === 'OUTSIDE') css['paint-order'] = 'stroke fill';
       if (align === 'INSIDE') css['/* text stroke */'] = 'inside stroke (approximated: CSS strokes are centered)';
     }
-    if (strokes.length && n.strokeWeight > 0 && !VECTORISH.has(n.type) && n.type !== 'TEXT') {
+    const sw4 = this.strokeSides(n);
+    if (strokes.length && sw4.sides.some(v => v > 0) && !VECTORISH.has(n.type) && n.type !== 'TEXT') {
       let c = this.paint(strokes[0], w, h) || 'currentColor';
       if (c.includes('gradient(')) { css['/* stroke */'] = `gradient stroke: ${c}`; c = cssColor(strokes[0].stops?.[0]?.color || { r: 0, g: 0, b: 0, a: 1 }); }
       const st = this.doc.styleRef(n.styleIdForStrokeFill);
       if (st && !c.startsWith('var(')) c = `var(${this.tokens.styleVar(st)}, ${c})`;
       const style = n.dashPattern?.length ? 'dashed' : 'solid';
-      const sw = cm.STROKE_WEIGHT || `${r2(n.strokeWeight)}px`;
-      const sides = ['Top', 'Right', 'Bottom', 'Left'].map(k => n[`border${k}Weight`] ?? 0);
-      if (n.borderStrokeWeightsIndependent && !sides.every(v => v === sides[0])) {
+      const { sides, uniform } = sw4;
+      // per-side weights are written in px (their resolved values): variants that store the same weight
+      // with and without a variable must not look different to the state comparison
+      const sw = n.borderStrokeWeightsIndependent ? `${r2(sides[0])}px` : (cm.STROKE_WEIGHT || `${r2(sides[0])}px`);
+      if (!uniform) {
         // Figma strokes take no layout space (unless "include strokes in layout" is on): per-side
         // strokes become inset shadows; real borders only when they count in layout or are dashed
+        const [t, r, b, l] = sides;
         if (n.strokesIncludedInLayout || style === 'dashed') {
-          for (const s of ['Top', 'Right', 'Bottom', 'Left']) { const bw = n[`border${s}Weight`]; if (bw) css[`border-${s.toLowerCase()}`] = `${r2(bw)}px ${style} ${c}`; }
+          ['top', 'right', 'bottom', 'left'].forEach((s, i) => { if (sides[i]) css[`border-${s}`] = `${r2(sides[i])}px ${style} ${c}`; });
         } else {
-          const t = n.borderTopWeight || 0, r = n.borderRightWeight || 0, b = n.borderBottomWeight || 0, l = n.borderLeftWeight || 0;
           strokeShadows = [t && `inset 0 ${r2(t)}px 0 0 ${c}`, b && `inset 0 -${r2(b)}px 0 0 ${c}`, l && `inset ${r2(l)}px 0 0 0 ${c}`, r && `inset -${r2(r)}px 0 0 0 ${c}`].filter(Boolean);
         }
       } else {
         // Figma strokes never affect layout -> outline (inside: negative offset) instead of border
-        const weight = n.borderStrokeWeightsIndependent ? sides[0] : n.strokeWeight;
-        css.outline = `${n.borderStrokeWeightsIndependent ? `${r2(weight)}px` : sw} ${style} ${c}`;
+        const weight = sides[0];
+        css.outline = `${sw} ${style} ${c}`;
         const off = n.strokeAlign === 'OUTSIDE' ? 0 : n.strokeAlign === 'CENTER' ? weight / 2 : weight;
         if (off) css['outline-offset'] = `-${r2(off)}px`;
       }
@@ -475,6 +497,55 @@ export class Converter {
     if (n.scrollDirection && n.scrollDirection !== 'NONE') css.overflow = n.scrollDirection === 'VERTICAL' ? 'hidden auto' : n.scrollDirection === 'HORIZONTAL' ? 'auto hidden' : 'auto';
     if (n.type === 'TEXT') Object.assign(css, this.textCss(n, cm));
     return css;
+  }
+
+  /**
+   * Where the text itself sits inside its box, from Figma's laid-out glyphs: { x, width, lines, lineWidths }
+   * (px, relative to the box; trailing spaces don't count). A fixed-width text box is often wider than
+   * its text (a 284px box around a 264px title). null when Figma stored no layout.
+   */
+  textInk(n) {
+    const glyphs = n.derivedTextData?.glyphs, lines = n.derivedTextData?.baselines;
+    if (!glyphs?.length || !lines?.length) return null;
+    const chars = [...(n.textData?.characters || '')];
+    // a layout stored for other text (an instance whose text was overridden without a new layout) doesn't count
+    const end = lines[lines.length - 1].endCharacter;
+    if (lines[0].firstCharacter !== 0 || !(end === chars.length || end === chars.length + 1)) return null;
+    const out = lines.map(l => {
+      let x0 = Infinity, x1 = -Infinity;
+      for (const g of glyphs) {
+        const i = g.firstCharacter;
+        if (i < l.firstCharacter || i >= l.endCharacter || /\s/.test(chars[i] ?? ' ')) continue;
+        x0 = Math.min(x0, g.position.x); x1 = Math.max(x1, g.position.x + (g.advance || 0) * (g.fontSize || n.fontSize || 0));
+      }
+      return x1 > x0 ? { x0, x1 } : null;
+    }).filter(Boolean);
+    if (!out.length) return null;
+    const x = Math.min(...out.map(l => l.x0)), right = Math.max(...out.map(l => l.x1));
+    return { x: r2(x), width: r2(right - x), lines: lines.length, ...(out.length > 1 ? { lineWidths: out.map(l => r2(l.x1 - l.x0)) } : {}) };
+  }
+
+  /**
+   * Stroke weights as Figma draws them: [top, right, bottom, left] and whether they differ per side.
+   * A weight bound to a variable takes the variable's value (default mode; the CSS uses the variable)
+   * over the copy stored on the layer, which can be stale or 0. "Independent" weights with no side
+   * stored fall back to the uniform weight.
+   */
+  strokeSides(n) {
+    const bound = {};
+    for (const e of n.variableConsumptionMap?.entries || []) {
+      const alias = e.variableData?.value?.alias;
+      const v = alias && this.doc.resolveVariable(alias, new Map())?.floatValue;
+      if (typeof v === 'number' && e.variableField) bound[e.variableField] = v;
+    }
+    const all = bound.STROKE_WEIGHT ?? n.strokeWeight ?? 0;
+    if (!n.borderStrokeWeightsIndependent) return { sides: [all, all, all, all], uniform: true, all };
+    const keys = ['Top', 'Right', 'Bottom', 'Left'];
+    const raw = keys.map(k => bound[`BORDER_${k.toUpperCase()}_WEIGHT`] ?? n[`border${k}Weight`]);
+    let sides = raw.every(v => v === undefined) ? [all, all, all, all] : raw.map(v => v ?? 0);
+    // every side 0, yet Figma stored the stroke's outline: Figma draws it, at the uniform weight
+    if (sides.every(v => !v) && all > 0 && n.strokeGeometry?.length) sides = [all, all, all, all];
+    return { sides, uniform: sides.every(v => v === sides[0]), all: sides[0] };
   }
 
   consumption(n) {
@@ -590,10 +661,12 @@ export class Converter {
   isIcon(n) {
     if (!['FRAME', 'INSTANCE', 'SYMBOL', 'GROUP', 'BOOLEAN_OPERATION'].includes(n.type) || !n.size) return false;
     if (n.size.x > this.iconMaxSize || n.size.y > this.iconMaxSize) return false;
+    const kidsOf = m => m.type === 'INSTANCE' ? this.doc.children(this.doc.node(gid(m.overriddenSymbolID || m.symbolData?.symbolID)) || {}) : this.doc.children(m);
+    if (n.type !== 'BOOLEAN_OPERATION' && this.isControl(n, kidsOf(n).filter(c => c.visible !== false))) return false;
     let ok = true, any = false, count = 0;
     const walk = (m, depth) => {
       if (!ok || depth > 8) return;
-      const kids = m.type === 'INSTANCE' ? this.doc.children(this.doc.node(gid(m.overriddenSymbolID || m.symbolData?.symbolID)) || {}) : this.doc.children(m);
+      const kids = kidsOf(m);
       for (const c of kids) {
         if (++count > 200) { ok = false; return; }
         if (c.type === 'TEXT') { ok = false; return; }
@@ -605,6 +678,28 @@ export class Converter {
     if (n.type === 'INSTANCE' && !n.symbolData) return false;
     walk(n, 0);
     return ok && any;
+  }
+  /**
+   * A small container that is a control around icons rather than an icon: kept as a box (its icons are still
+   * exported as SVGs), so its background, border and icon can be styled separately (hover, pressed), as
+   * Figma's own code does. One of:
+   *  - it paints something itself: a visible fill, stroke or effect (a round arrow button, an icon button);
+   *  - auto layout laying out two or more things (a row of icons);
+   *  - a plain frame/group whose bottom layer is a filled shape covering it, with content on top (a social
+   *    button: a circle behind a logo). Not for components: an icon drawn as a circle plus a glyph stays one.
+   */
+  isControl(n, kids) {
+    const shows = p => p.visible !== false && (p.opacity ?? 1) > 0 && (p.type !== 'SOLID' || (p.color?.a ?? 1) > 0);
+    if ((n.fillPaints || []).some(shows)) return true;
+    if ((n.strokePaints || []).some(shows) && Math.max(...this.strokeSides(n).sides) > 0) return true;
+    if ((n.effects || []).some(e => e.visible !== false)) return true;
+    if (n.stackMode && n.stackMode !== 'NONE' && kids.length >= 2) return true;
+    if ((n.type === 'FRAME' || n.type === 'GROUP') && kids.length >= 2) {
+      const bg = kids[0];
+      const covers = bg.size && bg.size.x >= n.size.x - 1 && bg.size.y >= n.size.y - 1;
+      if (covers && ['ELLIPSE', 'RECTANGLE', 'ROUNDED_RECTANGLE'].includes(bg.type) && (bg.fillPaints || []).some(shows)) return true;
+    }
+    return false;
   }
   singleImage(n, kids) {
     if (kids.length) return null;
@@ -685,7 +780,7 @@ export class Converter {
     };
     const ids = new Set([...setDefs.keys(), ...(sym.componentPropDefs || []).map(d => gid(d.id))]);
     for (const id of ids) { const d = defOf(id); if (d.type !== 'VARIANT' && d.value) put(id, d.value, false); }
-    const assigned = {};
+    const assigned = {}, swaps = [];
     for (const a of n.componentPropAssignments || []) {
       const v = this.doc.propValue(a);
       if (!v) continue;
@@ -693,7 +788,9 @@ export class Converter {
       put(id, v, true);
       const name = defOf(id).name;
       if (name) assigned[name.replace(/#.*$/, '')] = v.textValue?.characters ?? v.boolValue ?? (v.guidValue ? this.doc.componentName(this.doc.node(gid(v.guidValue)) || {}) || gid(v.guidValue) : undefined);
+      if (name && v.guidValue) swaps.push(name.replace(/#.*$/, '')); // an instance-swap property (an icon slot)
     }
+    Object.defineProperty(assigned, '_swaps', { value: swaps, enumerable: false });
     const instKey = keyOf(raw);
     // ids follow Figma's instance paths: I<instance id>;<override key>;…
     const childCtx = { levels: [...ctx.levels.map(l => ({ map: l.map, prefix: [...l.prefix, instKey] })), { map: this.overrideMap(n), prefix: [] }], props, explicit, idPrefix: ctx.idPrefix ? `${ctx.idPrefix};${instKey}` : `I${idOf(raw)}` };
@@ -764,6 +861,8 @@ export class Converter {
       const runs = this.textRuns(n); if (runs) spec.runs = runs;
       if (st) spec.textStyle = { name: st.name, className: this.tokens.textClass(st) };
       if (n.hyperlink?.url) spec.href = n.hyperlink.url;
+      const ink = this.textInk(n);
+      if (ink && Math.abs(ink.width - fin(n.size?.x)) > 1) spec.textInk = ink;
     }
     // instances inherit the main component's prototype interactions unless they override them
     const ix = this.interactionsOf(n.type === 'INSTANCE' && !n.prototypeInteractions?.length && symForBox ? symForBox : n);
@@ -821,8 +920,9 @@ export class Converter {
       }
       spec.asset = this.assets.svg(n, pureInstance && !bake ? `sym:${spec.component.id}:${r2(n.size.x)}x${r2(n.size.y)}` : `node:${spec.id}:${ctx.levels.length}`, label, { raw, ctx, conv: this, bake: bake || undefined });
       spec.assetKind = 'svg';
-      // the SVG draws the layer's own fills/strokes/effects: on the <img> they would paint a box behind it
-      for (const k of Object.keys(spec.style)) if (/^(background|outline|outline-offset|border.*|box-shadow|color)$/.test(k)) delete spec.style[k];
+      // the SVG draws the layer's own fills/strokes/effects: on the <img> they would paint a box behind it;
+      // and its content is inside the image: auto-layout padding on the <img> would only grow it
+      for (const k of Object.keys(spec.style)) if (/^(background|outline|outline-offset|border.*|box-shadow|color|display|gap|row-gap|column-gap|padding.*|flex-direction|flex-wrap|justify-content|align-items|align-content|overflow)$/.test(k)) delete spec.style[k];
       const ic = this.iconColor(raw, ctx);
       if (ic) spec.iconColor = ic;
       return spec;
