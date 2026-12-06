@@ -7,7 +7,7 @@
 import { spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, copyFileSync, rmSync, statSync, unlinkSync } from 'fs';
 import { homedir, tmpdir } from 'os';
-import { basename, dirname, join } from 'path';
+import { basename, dirname, join, win32 } from 'path';
 import { createRequire } from 'module';
 import { inflateRawSync } from 'zlib';
 
@@ -93,7 +93,7 @@ export const profileRoot = () => process.env.OPENFIG_MCP_PROFILE_DIR || join(hom
 export function installedBrowsers({ platform = process.platform, env = process.env, exists = existsSync, run = spawnSync } = {}) {
   const pf = [env.ProgramFiles || 'C:\\Program Files', env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', env.LOCALAPPDATA || ''].filter(Boolean);
   const list = platform === 'win32'
-    ? [['Microsoft Edge', 'Microsoft\\Edge\\Application\\msedge.exe'], ['Google Chrome', 'Google\\Chrome\\Application\\chrome.exe'], ['Brave', 'BraveSoftware\\Brave-Browser\\Application\\brave.exe'], ['Vivaldi', 'Vivaldi\\Application\\vivaldi.exe'], ['Chromium', 'Chromium\\Application\\chrome.exe']].flatMap(([n, rel]) => pf.map(b => [n, join(b, rel)]))
+    ? [['Microsoft Edge', 'Microsoft\\Edge\\Application\\msedge.exe'], ['Google Chrome', 'Google\\Chrome\\Application\\chrome.exe'], ['Brave', 'BraveSoftware\\Brave-Browser\\Application\\brave.exe'], ['Vivaldi', 'Vivaldi\\Application\\vivaldi.exe'], ['Chromium', 'Chromium\\Application\\chrome.exe']].flatMap(([n, rel]) => pf.map(b => [n, win32.join(b, rel)]))
     : platform === 'darwin'
       ? [['Microsoft Edge', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'], ['Google Chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'], ['Brave', '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'], ['Vivaldi', '/Applications/Vivaldi.app/Contents/MacOS/Vivaldi'], ['Chromium', '/Applications/Chromium.app/Contents/MacOS/Chromium']]
       : ['microsoft-edge', 'microsoft-edge-stable', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'brave-browser', 'vivaldi-stable'].map(n => {
@@ -250,21 +250,24 @@ async function trySso(page, origin, email) {
 async function waitForFig(dir, { progress, timeoutMs, closed }) {
   const end = Date.now() + timeoutMs;
   let last = null;
+  // the browser renames .crdownload to .fig at any moment: a file listed a moment ago may be gone
+  const sizeOf = f => { try { return statSync(f).size; } catch { return -1; } };
   while (Date.now() < end) {
     if (progress.state === 'canceled') throw new LinkError('download-failed', 'The browser canceled the download.');
-    const files = (() => { try { return readdirSync(dir).map(f => join(dir, f)).filter(f => statSync(f).isFile()); } catch { return []; } })();
+    const files = (() => { try { return readdirSync(dir).map(f => join(dir, f)).filter(f => { try { return statSync(f).isFile(); } catch { return false; } }); } catch { return []; } })();
     const done = files.find(f => /\.fig$/i.test(f));
     if (progress.state === 'completed' && done) return done;
     const candidate = done || files[0];
     if (candidate) {
-      const size = statSync(candidate).size;
+      const size = sizeOf(candidate);
+      if (size < 0) { last = null; await new Promise(r => setTimeout(r, 250)); continue; } // just renamed: list again
       if (last && last.file === candidate && last.size === size && size > 0) {
         try { readFigMeta(candidate); return candidate; } catch { /* not complete yet */ }
       }
       last = { file: candidate, size };
     }
     if (closed() && !candidate) throw new LinkError('download-failed', 'The browser closed (or crashed) before the download finished, and nothing usable was saved.');
-    if (closed() && candidate && last?.file === candidate && last.size === statSync(candidate).size) {
+    if (closed() && candidate && last?.file === candidate && last.size === sizeOf(candidate)) {
       try { readFigMeta(candidate); return candidate; } catch (e) { throw new LinkError('bad-download', `The downloaded file isn't a usable .fig (${e.message}).`); }
     }
     await new Promise(r => setTimeout(r, closed() ? 500 : 1000));

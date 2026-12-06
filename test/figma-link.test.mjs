@@ -74,7 +74,7 @@ test('readFigMeta and the browser/email discovery helpers', () => {
     require_write(f, Buffer.from('<html>'));
     assert.throws(() => readFigMeta(f), /not a \.fig/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  const ex = p => p.includes('Edge') || p.includes(join('Google', 'Chrome'));
+  const ex = p => p.includes('Edge') || p.includes('Google\\Chrome');
   assert.deepEqual(installedBrowsers({ platform: 'win32', env: { ProgramFiles: 'P', 'ProgramFiles(x86)': 'X' }, exists: p => ex(p) && p.startsWith('X') }).map(b => b.name), ['Microsoft Edge', 'Google Chrome']);
   assert.equal(installedBrowsers({ platform: 'darwin', exists: p => p.includes('Google Chrome.app') })[0].name, 'Google Chrome');
   assert.equal(workEmail({ platform: 'win32', env: {}, run: () => ({ status: 0, stdout: 'jane.doe@corp.com\r\n' }) }), 'jane.doe@corp.com');
