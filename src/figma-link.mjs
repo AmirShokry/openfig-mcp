@@ -5,7 +5,7 @@
 // PCs the company's identity provider, e.g. Microsoft Entra, signs in without a prompt); a one-time
 // visible sign-in. No Figma API, token or browser extension is used.
 import { spawn, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, copyFileSync, rmSync, statSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, copyFileSync, rmSync, statSync, unlinkSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, dirname, join, win32 } from 'path';
 import { createRequire } from 'module';
@@ -171,6 +171,40 @@ async function released(profile, ms = 10000) {
   const held = f => { if (!existsSync(f)) return false; if (process.platform !== 'win32') return true; try { unlinkSync(f); return false; } catch { return true; } };
   const end = Date.now() + ms;
   while (Date.now() < end && locks.some(held)) await new Promise(r => setTimeout(r, 250));
+}
+
+/** Whether a running browser holds the profile (a lock left behind by a crash doesn't count). */
+function inUse(profile) {
+  if (process.platform === 'win32') {
+    const f = join(profile, 'lockfile');
+    if (!existsSync(f)) return false;
+    try { unlinkSync(f); return false; } catch { return true; } // held open by the browser
+  }
+  // SingletonLock is a symlink to "<host>-<pid>"
+  try {
+    const pid = Number(readlinkSync(join(profile, 'SingletonLock')).split('-').pop());
+    if (!pid) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (e) { return e.code === 'EPERM'; } // no lock, or the process is gone; EPERM: alive (another user's)
+}
+
+/**
+ * Forget the Figma sign-in: delete the link-mode browser profiles (all, or the ones whose folder name
+ * contains `browser`, e.g. "edge"). Refuses while a link-mode browser is using one. Returns the removed folders.
+ */
+export function signOut({ browser } = {}) {
+  const root = profileRoot();
+  if (!existsSync(root)) return [];
+  const dirs = readdirSync(root).map(d => join(root, d)).filter(d => statSync(d).isDirectory() && (!browser || basename(d).includes(String(browser).toLowerCase())));
+  const busy = dirs.filter(inUse);
+  if (busy.length) throw new LinkError('busy', `A link-mode browser is using ${busy.map(d => basename(d)).join(', ')} right now (a server fetching the file, or a login window). Close it or wait for the fetch to finish, then try again.`);
+  for (const d of dirs) {
+    try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 }); }
+    catch (e) { throw new LinkError('busy', `Could not delete ${d} (${e.code || e.message}): a browser may still be using it. Close it and try again.`); }
+  }
+  if (!browser && existsSync(root) && !readdirSync(root).length) rmSync(root, { recursive: true, force: true });
+  return dirs;
 }
 
 // ---------------------------------------------------------------- the browser session

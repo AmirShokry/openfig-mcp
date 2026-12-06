@@ -20,6 +20,8 @@ CLI:
   openfig-mcp fetch   <figma link>                 Link mode (beta): download a fresh .fig, print its path.
                                                    Every command also accepts a link for <file.fig>.
   openfig-mcp login                                Link mode: sign in to Figma once in the link-mode browser
+  openfig-mcp logout  [browser]                    Link mode: forget the Figma sign-in (deletes the link-mode
+                                                   browser profiles, or only one browser's, e.g. "edge")
 
 <frame> = node id ("1:234"), Figma URL with node-id, or frame name.
 Options:
@@ -33,7 +35,7 @@ Env: OPENFIG_MCP_MAX_CHARS=<n>       same as --max-chars
      OPENFIG_MCP_BROWSER=<path>       browser for link mode (default: Edge, Chrome… or Chrome for Testing)`;
 
 const argv = process.argv.slice(2);
-const CMDS = new Set(['frames', 'export', 'render', 'tokens', 'components', 'search', 'flows', 'fetch', 'login']);
+const CMDS = new Set(['frames', 'export', 'render', 'tokens', 'components', 'search', 'flows', 'fetch', 'login', 'logout']);
 const flag = (name, def) => { const i = argv.indexOf(name); if (i < 0) return def; const v = argv[i + 1]; argv.splice(i, 2); return v; };
 const bool = name => { const i = argv.indexOf(name); if (i < 0) return false; argv.splice(i, 1); return true; };
 
@@ -70,6 +72,14 @@ if (!CMDS.has(argv[0])) {
     const { signIn } = await import('../src/figma-link.mjs');
     try { const how = await signIn({ log: say, onStatus: s => status[s] && say(status[s]) }); say(how === 'session' ? 'Already signed in to Figma.' : 'Signed in to Figma. Link mode will reuse this session.'); process.exit(0); }
     catch (e) { say(e.message); process.exit(2); }
+  }
+  if (cmd === 'logout') {
+    const { signOut, profileRoot } = await import('../src/figma-link.mjs');
+    try {
+      const removed = signOut({ browser: file });
+      say(removed.length ? `Signed out: deleted ${removed.join(', ')}.\nThe next link-mode start (or openfig-mcp login) signs in again.` : `Nothing to delete: no link-mode browser profile${file ? ` matching "${file}"` : ''} in ${profileRoot()}.`);
+      process.exit(0);
+    } catch (e) { say(e.message); process.exit(2); }
   }
   if (!file) { console.error(HELP); process.exit(1); }
   const { isLink, fetchFigmaFile } = await import('../src/figma-link.mjs');

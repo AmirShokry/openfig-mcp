@@ -10,7 +10,7 @@ import { inflateRawSync } from 'zlib';
 import { fileURLToPath } from 'url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { parseFigmaLink, readFigMeta, fetchFigmaFile, installedBrowsers, workEmail, isLink, LinkError } from '../src/figma-link.mjs';
+import { parseFigmaLink, readFigMeta, fetchFigmaFile, installedBrowsers, workEmail, isLink, LinkError, signOut } from '../src/figma-link.mjs';
 import { findBrowser } from '../src/verify.mjs';
 import { startFakeFigma } from './fake-figma.mjs';
 import { FigFile } from '../src/index.mjs';
@@ -149,8 +149,30 @@ test('sign-in that needs the person: stops clearly when not allowed, waits for t
   } finally { process.env.OPENFIG_MCP_PROFILE_DIR = prev; await clicky.close(); }
 });
 
+test('logout deletes the saved sign-in (refused while a browser uses it); the next run signs in again', { skip, timeout: 90000 }, async () => {
+  const profile = join(process.env.OPENFIG_MCP_PROFILE_DIR, readdirSync(process.env.OPENFIG_MCP_PROFILE_DIR)[0]);
+  // a browser holding the profile: refused, nothing deleted
+  const { chromium } = await import('playwright-core');
+  const holder = await chromium.launchPersistentContext(profile, { executablePath: exe, headless: true });
+  try {
+    assert.throws(() => signOut(), e => e instanceof LinkError && e.code === 'busy' && /using .* right now/.test(e.message));
+    assert.ok(existsSync(profile));
+  } finally { await holder.close(); }
+  // only another browser's profiles: nothing matches, nothing deleted
+  assert.deepEqual(signOut({ browser: 'no-such-browser' }), []);
+  assert.ok(existsSync(profile));
+  // signed out: the profile is gone, and the next fetch signs in again
+  assert.deepEqual(signOut(), [profile]);
+  assert.ok(!existsSync(process.env.OPENFIG_MCP_PROFILE_DIR));
+  assert.deepEqual(signOut(), []);
+  const before = fake.stats.ssoEmails.length;
+  const r = await run(KEY);
+  assert.equal(r.signin, 'sso');
+  assert.equal(fake.stats.ssoEmails.length, before + 1);
+});
+
 // ---------------------------------------------------------------- the MCP server in link mode
-const bin = join(here, '..', 'bin', 'openfig-mcp.mjs');
+const bin =join(here, '..', 'bin', 'openfig-mcp.mjs');
 async function serve(args, env) {
   const client = new Client({ name: 'test', version: '1.0.0' });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, ...args], env: { ...process.env, ...env }, stderr: 'ignore' }));
