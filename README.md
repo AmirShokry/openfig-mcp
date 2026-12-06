@@ -20,7 +20,7 @@ outlines, and the override-resolved component tree.
 ```json
 {
   "mcpServers": {
-    "openfig": {
+    "openfig-mcp": {
       "type": "stdio",
       "command": "npx",
       "args": ["-y", "openfig-mcp", "design.fig"],
@@ -44,6 +44,40 @@ These are only examples: ask in your own words, for your own stack.
 The file given in `args` is the default for every tool. Frames can be referenced by **name** (`"Login"`),
 **id** (`"12:345"`) or a **Figma URL** with `node-id`. Working with several files? Pass a folder
 (`"designs"`) instead, and name the file in the prompt ("…from `designs/app.fig`").
+
+### Working from a Figma link (beta)
+
+Instead of a downloaded `.fig`, give the server the file's link; every start then works on a **fresh
+copy**:
+
+```json
+{
+  "mcpServers": {
+    "openfig-mcp": { "command": "npx", "args": ["-y", "openfig-mcp", "https://www.figma.com/design/<file key>/<file name>"] }
+  }
+}
+```
+
+At start, a browser window of its own (Microsoft Edge first on Windows, then Chrome, Brave, Vivaldi or
+Chromium; if none is installed, Chrome for Testing is downloaded once) opens the file and runs **Main menu
+→ File → Save local copy**, exactly as you would. The `.fig` is checked and cached in
+`<OS temp>/openfig-mcp/figma-links/<file key>/<file name>.fig`, then the window closes. No Figma API,
+token or extension is involved, and your own browsers aren't touched.
+
+**Signing in.** The window has its own profile, which keeps the Figma session between starts. When it
+isn't signed in, it signs in with **single sign-on** using your work email (on Windows the work account,
+`whoami /upn`; or `OPENFIG_MCP_SSO_EMAIL`). On managed work PCs (Microsoft Entra, Okta FastPass) your
+company's identity provider completes that without a prompt. Otherwise the window asks you to sign in
+once; `npx openfig-mcp login` does that up front.
+
+Until the copy is ready, or if it can't be fetched (not signed in, file not found or no access, copying
+disabled by the owner, broken download…), tools say so and the agent tells you and stops. After fixing
+it, ask the agent to call `reload_figma_link`, or restart the server. A link can't be combined with `.fig`
+files. FigJam boards, Slides and Community pages are refused with an explanation. In a terminal,
+`npx openfig-mcp fetch <link>` prints the fresh copy's path and every CLI command accepts a link.
+
+Beta: the tool works through Figma's English interface; if Figma changes those menus, it reports which
+step failed.
 
 ### Other clients
 
@@ -75,6 +109,7 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | `export_svg` | any icon / logo / vector as SVG |
 | `get_preview_harness` | blueprint for previewing a page behind a login or that needs a backend: a worked React example (Vite, or esbuild without Vite) of a harness that renders the one component at the frame's size with mock providers, props and network answers, with the frame id, size, port and paths filled in, plus the harness contract. The agent extends it, adapts it to any framework or language, or replaces it with its own approach, as long as the contract holds |
 | `finish_verification` | the agent's last step before it marks the work complete: stops every dev/preview server the tool started, and checks the files the agent created or edited (it passes the list it kept) for leftover `data-figma-id` (and similar) attributes and comments that mention Figma. Report only: it changes nothing, the agent removes what it added and calls it again until clean |
+| `reload_figma_link` | link mode (beta): fetch the configured Figma link again (after the user signed in, got access…, or for the latest version) |
 | `read_more` | continues a response that was truncated: takes the cursor given at its end and returns the next part |
 | `check_fonts` | the fonts a frame or file needs, the file found for each, and which are missing |
 | `verify_implementation` | **checks the agent's result against the design**: opens the page (an .html file, or a URL; with `command`, e.g. `npm run dev`, the tool starts that dev server itself, reuses it for later checks and stops it), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
@@ -268,6 +303,9 @@ fig.tokens().css;
 | Option | |
 |---|---|
 | `--max-chars <n>` / `OPENFIG_MCP_MAX_CHARS=<n>` | character budget for one tool response (default `100000`; `200k` style values work). See [Response size](#response-size) |
+| `OPENFIG_MCP_FIGMA_URL=<link>` | link mode (beta): same as passing a Figma link. See [Working from a Figma link](#working-from-a-figma-link-beta) |
+| `OPENFIG_MCP_SSO_EMAIL=<email>` | link mode: work email for single sign-on (default on Windows: the signed-in work account) |
+| `OPENFIG_MCP_BROWSER=<path>` | link mode: the browser to use (default: Edge, Chrome, Brave, Vivaldi, Chromium, else Chrome for Testing) |
 | `OPENFIG_MCP_EXPORT_DIR=<dir>` | root folder for `get_frame` exports when no `outDir` is given (default: `<OS temp>/openfig-mcp`) |
 | `OPENFIG_MCP_FONT_DIRS=dir1;dir2` | extra folders searched for the design's font files (after `fonts/` next to the .fig and in the workspace). See [Fonts](#fonts) |
 

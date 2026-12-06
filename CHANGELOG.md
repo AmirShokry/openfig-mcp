@@ -2,6 +2,25 @@
 
 ## 0.4.1
 
+### Added (beta)
+- **Link mode**: give the server a Figma link instead of a `.fig` (`"args": ["-y", "openfig-mcp",
+  "https://www.figma.com/design/<key>/<name>"]`, or `OPENFIG_MCP_FIGMA_URL`). At every start it fetches a
+  fresh copy by itself: its own browser window (Edge first on Windows, then Chrome, Brave, Vivaldi,
+  Chromium, or Chrome for Testing downloaded once) opens the file and runs Main menu > File > Save local
+  copy, and the `.fig` is checked and cached under `<temp>/openfig-mcp/figma-links/<key>/`. No Figma
+  API, token or browser extension.
+- **Sign-in handling**: the window's profile keeps the Figma session. When signed out it signs in by
+  itself with single sign-on using the work email (`whoami /upn` on Windows, or `OPENFIG_MCP_SSO_EMAIL`):
+  on managed work PCs (Microsoft Entra, Okta FastPass) the identity provider completes it without a
+  prompt. Otherwise the window asks for a one-time sign-in; `npx openfig-mcp login` does it up front.
+  Works with SSO-only accounts (`/email_only`, any identity provider).
+- Every failure stops with a clear message for the agent to pass on: invalid or unsupported link
+  (FigJam, Slides, Community page), link and `.fig` files mixed, not signed in, file not found or no
+  access, copying disabled by the owner, broken download, editor or download timeouts. `reload_figma_link`
+  fetches again; `npx openfig-mcp fetch <link>` and every CLI command accept a link.
+- Beta: Save local copy is driven through Figma's English interface ("Main menu", "File", "Save local
+  copy…", with the Actions search as a fallback); a change in Figma's UI shows up as a clear error.
+
 ### Added
 - **`read_more`**: a response longer than the budget is no longer cut off silently. The full text is
   saved under `<temp>/openfig-mcp/responses/`, the response ends with how much was shown and a cursor,
