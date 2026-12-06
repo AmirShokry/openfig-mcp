@@ -35,7 +35,7 @@ after(async () => { await client?.close(); if (out) rmSync(out, { recursive: tru
 test('exposes all tools and the implement_frame prompt', { skip }, async () => {
   const { tools } = await client.listTools();
   const names = tools.map(t => t.name).sort();
-  assert.deepEqual(names, ['check_fonts', 'export_svg', 'finish_verification', 'verify_implementation', 'get_component', 'get_design_tokens', 'get_frame', 'get_preview_harness', 'get_prototype_flows', 'read_more', 'list_components', 'list_fig_files', 'list_frames', 'render_frame', 'search_nodes'].sort());
+  assert.deepEqual(names, ['check_fonts', 'export_svg', 'finish_verification', 'verify_implementation', 'get_component', 'get_design_tokens', 'get_frame', 'get_preview_harness', 'get_prototype_flows', 'read_more', 'reload_figma_link', 'list_components', 'list_fig_files', 'list_frames', 'render_frame', 'search_nodes'].sort());
   const { prompts } = await client.listPrompts();
   assert.ok(prompts.some(p => p.name === 'implement_frame'));
 });
