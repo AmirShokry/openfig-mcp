@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync, copyFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { loadFig } from './doc.mjs';
-import { Converter, variantStates, animationLoops, keyOf } from './convert.mjs';
+import { Converter, variantStates, animationLoops, keyOf, AUTO_NAME } from './convert.mjs';
 import { toHtml, countNodes } from './html.mjs';
 import { TokenRegistry } from './tokens.mjs';
 import { nodeToSvg, svgToPng } from './render.mjs';
@@ -27,6 +27,40 @@ function hasScreenInside(doc, n, depth) {
     if (depth > 1 && hasScreenInside(doc, k, depth - 1)) return true;
   }
   return false;
+}
+
+/**
+ * Names the icons inside each component instance (spec.component.icons), whether or not the component
+ * exposes them as a property (a star button has no "Icon" property, but its icon is still the "star"
+ * component). Returns component name -> Set of icon names.
+ */
+function nameIcons(spec) {
+  const byComponent = new Map();
+  // an icon: an SVG export of icon size (not a line, divider, illustration or wide logo)
+  const isIcon = k => {
+    if (!k.asset || k.assetKind !== 'svg' || !k._fig) return false;
+    const { w, h } = k._fig, big = Math.max(w, h), small = Math.min(w, h);
+    return big <= 64 && small >= 2 && big / small <= 3;
+  };
+  // its name: the component it is, else the layer's own name; "Vector", "Frame 12"… say nothing
+  const nameOf = k => [k.component?.name, k.name].find(x => x && !AUTO_NAME.test(x));
+  // an instance exported whole (an icon button) also names the icon set through its icon-swap properties
+  const label = k => { const swaps = (k.component?.props?._swaps || []).map(p => k.component.props[p]).filter(Boolean); return `${nameOf(k)}${swaps.length ? ` (${swaps.join(', ')})` : ''}`; };
+  const visit = s => {
+    if (s.component && !s.asset) {
+      const icons = [];
+      const walk = c => { for (const k of c.children || []) { if (isIcon(k)) { if (nameOf(k) && nameOf(k) !== s.component.name) icons.push(label(k)); } else if (!k.component) walk(k); } };
+      walk(s);
+      if (icons.length) {
+        s.component.icons = [...new Set(icons)];
+        const set = byComponent.get(s.component.name) || byComponent.set(s.component.name, new Set()).get(s.component.name);
+        s.component.icons.forEach(i => set.add(i));
+      }
+    }
+    (s.children || []).forEach(visit);
+  };
+  visit(spec);
+  return byComponent;
 }
 
 export class FigFile {
@@ -214,13 +248,14 @@ export class FigFile {
    * Writes files to outDir, or by default to <OS temp>/openfig-mcp/<file>/<frame>-<id>
    * (OPENFIG_MCP_EXPORT_DIR overrides the root). Nothing is written into the workspace unless asked.
    */
-  async getFrame(ref, { outDir, write = true, maxChars = 100000, render = true, textSizing = 'exact', pinTextBoxes, roots = [] } = {}) {
+  async getFrame(ref, { outDir, write = true, maxChars = 100000, render = true, textSizing = 'exact', roots = [] } = {}) {
     const doc = this.doc;
     const { node, ctx } = this.locate(ref);
-    const conv = new Converter(doc, { textSizing: pinTextBoxes === false ? 'fluid' : pinTextBoxes === true ? 'exact' : textSizing });
+    const conv = new Converter(doc, { textSizing });
     const t0 = Date.now();
     const spec = conv.build(node, null, ctx);
     if (!spec) throw new Error(`Node ${idOf(node)} is hidden`);
+    const iconsByComponent = nameIcons(spec);
     const states = variantStates(doc, conv);
     const loops = animationLoops(states);
     const fonts = [...conv.fonts.values()];
@@ -296,7 +331,7 @@ export class FigFile {
     const meta = {
       file: doc.name, frame: { id: idOf(node), name: node.name, type: node.type, size: { width: r2(node.size?.x), height: r2(node.size?.y) }, page: doc.pageOf(node)?.name },
       stats: { ...conv.stats, cssClasses: full.classCount, ...assetSummary, ms: Date.now() - t0 },
-      fonts: requiredFonts, fontWarning: fontWarning(requiredFonts, fontOpts), components: [...conv.components.values()], states, animations: loops,
+      fonts: requiredFonts, fontWarning: fontWarning(requiredFonts, fontOpts), components: [...conv.components.values()].map(c => iconsByComponent.has(c.name) ? { ...c, icons: [...iconsByComponent.get(c.name)] } : c), states, animations: loops,
       interactions: conv.interactions.filter(i => !i.list.every(x => x.action === 'SWAP_STATE')).map(i => ({ node: i.node.name, id: i.node.id, interactions: i.list })),
       scrolling: scrollInfo(spec),
     };
@@ -312,6 +347,43 @@ export class FigFile {
     let css = full.css;
     if (css.length > maxChars / 3) css = css.slice(0, maxChars / 3) + `\n/* … truncated; full stylesheet in ${files.css || 'styles.css'} */`;
     return { meta, spec, summary, html, css, tokensCss, fullHtml: full.html, fullCss: full.css, files, dir, truncatedDepth: depthUsed === Infinity ? null : depthUsed, sections: (spec.children || []).map(c => ({ id: c.id, name: c.name, type: c.type, nodes: countNodes(c), box: `${c.box.left ?? ''} ${c.box.top ?? ''} ${c.box.width ?? 'auto'}×${c.box.height ?? 'auto'}`.trim() })) };
+  }
+
+  /**
+   * A compact outline of a frame's layer tree: one line per visible layer with its id, type, name, size and
+   * position in the frame, auto layout, component/variant, icon or image, and text. `depth` limits nesting.
+   */
+  async outline(ref, { depth = Infinity } = {}) {
+    const { node, ctx } = this.locate(ref);
+    const spec = new Converter(this.doc).build(node, null, ctx);
+    if (!spec) throw new Error(`Node ${idOf(node)} is hidden`);
+    nameIcons(spec);
+    const lines = [];
+    let hidden = 0;
+    const T = { FRAME: 'frame', GROUP: 'group', INSTANCE: 'instance', SYMBOL: 'component', TEXT: 'text', RECTANGLE: 'rect', ROUNDED_RECTANGLE: 'rect', ELLIPSE: 'ellipse', VECTOR: 'vector', LINE: 'line', BOOLEAN_OPERATION: 'boolean', SECTION: 'section', STAR: 'star', REGULAR_POLYGON: 'polygon' };
+    // each layer's box in its parent, as Figma laid it out (rotated layers: the box they cover)
+    const walk = (s, d, ox = 0, oy = 0) => {
+      if (d > depth) { hidden += countNodes(s); return; }
+      const f = s._fig, st = s.style || {};
+      const b = d === 0 ? { x: 0, y: 0, w: f?.w, h: f?.h } : f && { x: ox + f.x, y: oy + f.y, w: f.w, h: f.h };
+      const parts = [`${s.id}`, T[s.type] || s.type.toLowerCase(), `"${s.name}"`];
+      if (b) parts.push(`${r2(b.w)}×${r2(b.h)} @${r2(b.x)},${r2(b.y)}${s.box?.transform ? ' rotated' : ''}`);
+      const short = v => String(v).replace(/var\((--[\w-]+)(, [^)]*)?\)/g, '$1');
+      const pad = st.padding && (p => p.every(x => x === p[0]) ? p[0] : p.join(' '))(short(st.padding).split(' '));
+      const clip = v => { const t = (typeof v === 'string' ? v : JSON.stringify(v)).replace(/\s+/g, ' '); return t.length > 30 ? `"${t.slice(0, 28)}…"` : t; };
+      if (st.display === 'flex' || st.display === 'grid') parts.push(`[${st.display === 'grid' ? 'grid' : st['flex-direction'] === 'column' ? 'column' : 'row'}${st.gap ? ` gap ${short(st.gap)}` : ''}${pad ? ` pad ${pad}` : ''}${st['flex-wrap'] ? ' wrap' : ''}]`);
+      if (s.box?.position === 'absolute' && d > 0) parts.push('absolute');
+      if (s.component) parts.push(`<${s.component.name}${s.component.variant ? ` ${Object.entries(s.component.variant).map(([k, v]) => `${k}=${v}`).join(', ')}` : ''}${s.component.props ? ` {${Object.entries(s.component.props).map(([k, v]) => `${k}: ${clip(v)}`).join(', ')}}` : ''}>`);
+      if (s.component?.icons) parts.push(`icons: ${s.component.icons.join(', ')}`);
+      if (s.asset) parts.push(s.assetKind === 'svg' ? 'icon/vector (svg)' : 'image (png)');
+      if (s.image) parts.push('image');
+      if (s.type === 'TEXT') parts.push(JSON.stringify(s.text.length > 60 ? s.text.slice(0, 57) + '…' : s.text) + (s.textInk ? ` (text ${s.textInk.width}px wide)` : ''));
+      lines.push(`${'  '.repeat(d)}${parts.join('  ')}`);
+      if (!s.asset) for (const c of s.children || []) walk(c, d + 1, b?.x ?? ox, b?.y ?? oy);
+    };
+    walk(spec, 0);
+    if (hidden) lines.push(`… ${hidden} deeper layer(s) not shown (raise depth, or call get_outline on a layer's id)`);
+    return { text: lines.join('\n'), nodes: lines.length, frame: { id: idOf(node), name: node.name, size: { width: r2(node.size?.x), height: r2(node.size?.y) } } };
   }
 
   /** PNG preview of a node. */
@@ -390,8 +462,8 @@ export function summarize(meta, files, dir) {
   if (meta.components.length) {
     L.push(`\n## Components used`);
     const byName = new Map();
-    for (const c of meta.components) { if (!byName.has(c.name)) byName.set(c.name, { uses: 0, variants: new Set() }); const e = byName.get(c.name); e.uses += c.uses; if (c.variant) e.variants.add(fmtVariant(c.variant)); }
-    for (const [name, e] of [...byName].sort((a, b) => b[1].uses - a[1].uses)) L.push(`- ${name} ×${e.uses}${e.variants.size ? ` — ${[...e.variants].slice(0, 4).join(' | ')}${e.variants.size > 4 ? ` | …+${e.variants.size - 4}` : ''}` : ''}`);
+    for (const c of meta.components) { if (!byName.has(c.name)) byName.set(c.name, { uses: 0, variants: new Set(), icons: new Set() }); const e = byName.get(c.name); e.uses += c.uses; if (c.variant) e.variants.add(fmtVariant(c.variant)); (c.icons || []).forEach(i => e.icons.add(i)); }
+    for (const [name, e] of [...byName].sort((a, b) => b[1].uses - a[1].uses)) L.push(`- ${name} ×${e.uses}${e.variants.size ? ` — ${[...e.variants].slice(0, 4).join(' | ')}${e.variants.size > 4 ? ` | …+${e.variants.size - 4}` : ''}` : ''}${e.icons.size ? ` — icons: ${[...e.icons].slice(0, 8).join(', ')}${e.icons.size > 8 ? ` …+${e.icons.size - 8}` : ''}` : ''}`);
   }
   const changeText = s => {
     const ch = Object.entries(s.changes).map(([p, c]) => `${p}: ${Object.entries(c).filter(([k]) => !k.startsWith('/*')).map(([k, v]) => `${k} → ${v}`).join('; ')}`).filter(x => !x.endsWith(': ')).join(' | ');
