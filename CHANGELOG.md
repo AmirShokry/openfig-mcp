@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.4.2
+
+### Added
+- `openfig-mcp logout [browser]`: forget link mode's Figma sign-in by deleting its browser profile (all,
+  or one browser's); refused while a link-mode window is using it.
+- **`get_outline`**: a compact outline of a frame's layer tree, one line per layer (id, type, name, size
+  and position in the frame, auto layout, component, variant and property values, icons, text). `depth`
+  limits nesting.
+- `verify_implementation` **`steps`**: click, hover, fill, press, check… before comparing, to reach the
+  state a frame shows (a toggle on, a star filled, a menu open).
+- `spec.json`: for text whose box is wider than the text, `textInk` (the text's own width and line
+  widths, from Figma's glyph layout).
+- The icons inside each component instance are listed by name (summary "Components used" and
+  `spec.json`), also when the component has no Icon property; an icon button exported whole shows its
+  icon property (`Icon Button (X)`).
+- Agent instructions: when the project already has theme keys (Tailwind theme, CSS variables, a theme
+  object, token files), map the design's tokens to the keys with the same value instead of adding new
+  ones, and report the keys added.
+
+### Changed
+- `get_outline` runs only the conversion (no variant states, fonts, assets or second pass over the layers):
+  about 20× faster on a large screen.
+- Removed the `pinTextBoxes` option (`getFrame`, `Converter`); `textSizing: 'exact' | 'fluid'` is the one
+  setting for it.
+- `<button>` is chosen by what an element does and looks like, not by its name: a small element holding
+  only a short label and/or icons becomes a button when it has a click interaction or hover / pressed /
+  focus states (a "Like" toggle, an unnamed "Component 47" with a hover state), or when its component is
+  called "button". A large or image-holding element ("CTA banner") stays a `<div>`, and nothing inside a
+  button becomes a button (no `<button>` inside `<button>`).
+- Icons listed per component are icon-sized SVG exports named by their component (no dividers, wide logos,
+  "Vector"/"Frame 12" layers or the component itself), and an icon button's label adds only its icon-swap
+  property values (`Icon Button (X)`), not text properties.
+- Small controls are no longer flattened into one SVG: a frame that paints something itself (a round arrow
+  button, a checkbox, an icon button with a background), an auto-layout row of icons, or a group of a
+  filled shape behind a logo (a social button) stays a box with its icons inside as SVGs, like Figma's own
+  code, so its background, border and icon can be styled separately (hover, pressed, checked, disabled).
+  Icons themselves, including components drawn as a circle plus a glyph, are still one SVG.
+
+### Fixed
+- Divider lines didn't draw: an upright zero-height (or zero-width) line was exported as an `<img>` 0px
+  tall whose SVG didn't contain the stroke. The image now has room for the stroke, with negative margins
+  so the layout is unchanged.
+- A frame exported as an SVG `<img>` kept its auto-layout CSS; its padding made the image larger than the
+  frame (a 32px button became 40px wide).
+- Padding larger than the frame (e.g. a desktop frame's padding kept on a mobile copy) grew the box and
+  pushed the content off-screen. It now shrinks to fit, and the content sits where Figma puts it.
+- Links in part of a text (an email, "Terms") were dropped. They are now `<a href>`.
+- A stroke with per-side weights could come out as `outline: 0px` while the preview (and Figma) drew
+  it: side weights bound to variables now take the variable's value, and sides stored as 0 for a
+  stroke Figma draws take the uniform weight. HTML, preview and verification read the weights the same
+  way.
+
 ## 0.4.1
 
 ### Added (beta)

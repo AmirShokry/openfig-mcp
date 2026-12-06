@@ -70,6 +70,11 @@ isn't signed in, it signs in with **single sign-on** using your work email (on W
 company's identity provider completes that without a prompt. Otherwise the window asks you to sign in
 once; `npx openfig-mcp login` does that up front.
 
+The sign-in is kept in that window's own browser profile, `~/.openfig-mcp/browser-profile/<browser>/`
+(or `OPENFIG_MCP_PROFILE_DIR`). To sign out or switch accounts, run `npx openfig-mcp logout`: it deletes the
+profile (`npx openfig-mcp logout edge` only Edge's), and the next start signs in again. It refuses while
+a link-mode window is open.
+
 Until the copy is ready, or if it can't be fetched (not signed in, file not found or no access, copying
 disabled by the owner, broken download…), tools say so and the agent tells you and stops. After fixing
 it, ask the agent to call `reload_figma_link`, or restart the server. A link can't be combined with `.fig`
@@ -101,6 +106,7 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | `list_frames` | pages → sections → screens / frames / component sets, with ids, sizes, prototype start points |
 | `get_frame` | **the main tool.** Summary (fonts, components + variants, tokens, `:hover`/`:active` states, auto-playing animations, navigation & modals) **plus** an HTML + CSS reproduction. Writes an export folder (below) |
 | `render_frame` | optional PNG of any frame/node for a quick visual overview (not needed to implement: `get_frame` has the exact values) |
+| `get_outline` | a compact outline of a frame's layer tree, one line per layer: id, type, name, size and position in the frame, auto layout, component + variant + property values, the icons inside, and text (with its visible width when the box is wider). `depth` limits nesting |
 | `get_design_tokens` | color / text / effect styles **and Figma Variables (all modes, e.g. light/dark)** as CSS custom properties + typography classes, or JSON |
 | `list_components` | components & variant sets with their properties (`State=Hover`, `Size=lg`…) and usage counts |
 | `get_component` | every variant, the CSS diff between interactive states, HTML/CSS of the set |
@@ -112,7 +118,7 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | `reload_figma_link` | link mode (beta): fetch the configured Figma link again (after the user signed in, got access…, or for the latest version) |
 | `read_more` | continues a response that was truncated: takes the cursor given at its end and returns the next part |
 | `check_fonts` | the fonts a frame or file needs, the file found for each, and which are missing |
-| `verify_implementation` | **checks the agent's result against the design**: opens the page (an .html file, or a URL; with `command`, e.g. `npm run dev`, the tool starts that dev server itself, reuses it for later checks and stops it), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists |
+| `verify_implementation` | **checks the agent's result against the design**: opens the page (an .html file, or a URL; with `command`, e.g. `npm run dev`, the tool starts that dev server itself, reuses it for later checks and stops it), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists. `steps` (click, hover, fill, press, check…) bring the page to a state first, e.g. a toggle on or a star filled, to compare with the frame that shows it |
 
 Plus an MCP prompt **`implement_frame`** (in VS Code: `/mcp.openfig.implement_frame`).
 
