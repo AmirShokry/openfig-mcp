@@ -23,14 +23,15 @@ export function typographyCss(n) {
   if (lh) {
     if (lh.units === 'PIXELS') css['line-height'] = `${r2(lh.value)}px`;
     else if (lh.units === 'PERCENT') {
-      if (lh.value !== 100) css['line-height'] = r2(lh.value / 100);
+      // Figma lays out a relative line height rounded to whole pixels (16px at 140% -> 22px, not 22.4)
+      if (lh.value !== 100) css['line-height'] = n.fontSize ? `${Math.round(n.fontSize * lh.value / 100)}px` : r2(lh.value / 100);
       else {
         // Figma "Auto" = the font's own line height, which Figma records per font in derivedTextData
         const meta = (n.derivedTextData?.fontMetaData || []).find(m => m.key?.family === f.family && (m.key?.style === f.style || !f.style)) || n.derivedTextData?.fontMetaData?.[0];
         css['line-height'] = meta?.fontLineHeight ? r2(meta.fontLineHeight) : 'normal';
       }
     }
-    else if (lh.units === 'RAW') css['line-height'] = r2(lh.value);
+    else if (lh.units === 'RAW') css['line-height'] = n.fontSize ? `${Math.round(n.fontSize * lh.value)}px` : r2(lh.value);
   }
   // Figma "vertical trim" (cap height to baseline) -> CSS text-box trimming
   if (n.leadingTrim === 'CAP_HEIGHT') css['text-box'] = 'trim-both cap alphabetic';

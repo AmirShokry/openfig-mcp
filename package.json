@@ -21,7 +21,7 @@
   },
   "scripts": {
     "start": "node bin/openfig-mcp.mjs",
-    "test": "node --test test/unit.test.mjs test/server.test.mjs test/render.test.mjs test/mcp.test.mjs test/processes.test.mjs test/figma-link.test.mjs",
+    "test": "node --test test/unit.test.mjs test/server.test.mjs test/render.test.mjs test/mcp.test.mjs test/processes.test.mjs",
     "fidelity": "node test/fidelity.mjs",
     "compare-figma": "node test/compare-figma.mjs"
   },

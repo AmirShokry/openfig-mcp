@@ -63,6 +63,14 @@ function nameIcons(spec) {
   return byComponent;
 }
 
+// a layer entirely outside a frame that clips its content (and doesn't scroll): Figma never shows it
+function clippedAway(root, c) {
+  const ov = root.style?.overflow || '';
+  if (!/hidden|clip/.test(ov) || /auto|scroll/.test(ov) || !root._fig || !c._fig) return false;
+  const W = root._fig.w, H = root._fig.h, b = c._fig;
+  return b.x >= W || b.y >= H || b.x + b.w <= 0 || b.y + b.h <= 0;
+}
+
 export class FigFile {
   static async open(path) { return new FigFile(await loadFig(path)); }
   constructor(doc) { this.doc = doc; }
@@ -346,7 +354,7 @@ export class FigFile {
     }
     let css = full.css;
     if (css.length > maxChars / 3) css = css.slice(0, maxChars / 3) + `\n/* … truncated; full stylesheet in ${files.css || 'styles.css'} */`;
-    return { meta, spec, summary, html, css, tokensCss, fullHtml: full.html, fullCss: full.css, files, dir, truncatedDepth: depthUsed === Infinity ? null : depthUsed, sections: (spec.children || []).map(c => ({ id: c.id, name: c.name, type: c.type, nodes: countNodes(c), box: `${c.box.left ?? ''} ${c.box.top ?? ''} ${c.box.width ?? 'auto'}×${c.box.height ?? 'auto'}`.trim() })) };
+    return { meta, spec, summary, html, css, tokensCss, fullHtml: full.html, fullCss: full.css, files, dir, truncatedDepth: depthUsed === Infinity ? null : depthUsed, sections: (spec.children || []).map(c => ({ id: c.id, name: c.name, type: c.type, nodes: countNodes(c), outside: clippedAway(spec, c), box: `${c.box.left ?? ''} ${c.box.top ?? ''} ${c.box.width ?? 'auto'}×${c.box.height ?? 'auto'}`.trim() })) };
   }
 
   /**
@@ -462,8 +470,8 @@ export function summarize(meta, files, dir) {
   if (meta.components.length) {
     L.push(`\n## Components used`);
     const byName = new Map();
-    for (const c of meta.components) { if (!byName.has(c.name)) byName.set(c.name, { uses: 0, variants: new Set(), icons: new Set() }); const e = byName.get(c.name); e.uses += c.uses; if (c.variant) e.variants.add(fmtVariant(c.variant)); (c.icons || []).forEach(i => e.icons.add(i)); }
-    for (const [name, e] of [...byName].sort((a, b) => b[1].uses - a[1].uses)) L.push(`- ${name} ×${e.uses}${e.variants.size ? ` — ${[...e.variants].slice(0, 4).join(' | ')}${e.variants.size > 4 ? ` | …+${e.variants.size - 4}` : ''}` : ''}${e.icons.size ? ` — icons: ${[...e.icons].slice(0, 8).join(', ')}${e.icons.size > 8 ? ` …+${e.icons.size - 8}` : ''}` : ''}`);
+    for (const c of meta.components) { if (!byName.has(c.name)) byName.set(c.name, { uses: 0, variants: new Set(), icons: new Set(), ids: new Set() }); const e = byName.get(c.name); e.uses += c.uses; e.ids.add(c.setId || c.symbolId); if (c.variant) e.variants.add(fmtVariant(c.variant)); (c.icons || []).forEach(i => e.icons.add(i)); }
+    for (const [name, e] of [...byName].sort((a, b) => b[1].uses - a[1].uses)) L.push(`- ${name} ×${e.uses} (${[...e.ids].join(', ')})${e.variants.size ? ` — ${[...e.variants].slice(0, 4).join(' | ')}${e.variants.size > 4 ? ` | …+${e.variants.size - 4}` : ''}` : ''}${e.icons.size ? ` — icons: ${[...e.icons].slice(0, 8).join(', ')}${e.icons.size > 8 ? ` …+${e.icons.size - 8}` : ''}` : ''}`);
   }
   const changeText = s => {
     const ch = Object.entries(s.changes).map(([p, c]) => `${p}: ${Object.entries(c).filter(([k]) => !k.startsWith('/*')).map(([k, v]) => `${k} → ${v}`).join('; ')}`).filter(x => !x.endsWith(': ')).join(' | ');

@@ -11,7 +11,6 @@ import { Converter, variantStates } from './convert.mjs';
 import { idOf } from './util.mjs';
 import { ensureServer, stopAll, runningServers } from './processes.mjs';
 import { harnessBlueprint, HARNESS_DIR } from './harness.mjs';
-import { FigmaLink, isLink, parseFigmaLink } from './figma-link.mjs';
 import { findVerificationLeftovers, leftoversReport } from './cleanup.mjs';
 
 const PKG = createRequire(import.meta.url)('../package.json');
@@ -94,6 +93,23 @@ const fail = e => ({ content: [{ type: 'text', text: `Error: ${e.message || e}` 
 const fileArg = z.string().optional().describe('Path or name of the .fig file. Optional when the workspace has exactly one .fig file or one was passed on the command line.');
 const frameArg = z.string().describe('Frame/node to use: a node id like "1:234", a Figma URL containing node-id=1-234, or the frame name (e.g. "MacBook Pro 14\\" - 4", "Login").');
 
+// The last pass before the work is done: everything to compare with the design, from what the browser
+// computes (global CSS, resets, a root font-size or a UI library can override what the code says).
+const FINAL_CHECK = `FINAL CHECK, after verify_implementation reports no more differences and before the cleanup: go through EVERY element of the frame (not only the ones verify_implementation listed) and compare it with the values in the summary and spec.json. Compare what the browser computes (computed styles / the rendered page), not what the code says: global CSS, CSS resets, a root font-size, an inherited style or a UI library's defaults can override it. Tag elements with data-figma-id so verify_implementation compares them, and pass "steps" to reach each state. Check:
+   - Spacing: every vertical and horizontal gap between siblings, every padding, the alignment along and across each auto-layout (gap, padding, justify / align in spec.json). No stray margins from p, h1–h6, ul, button or a library's defaults.
+   - Sizes: the width and height of every box; fixed, hug or fill (stretches with its parent or not); min / max sizes; the aspect ratio of images and icons.
+   - Text, for every text: the font family really drawn (not a fallback), size, weight, style (italic), line height, letter spacing, color, alignment, case (uppercase…), decoration (underline / strike-through; links' default underline removed unless the design has it), number of lines and where it wraps, truncation (ellipsis / line clamp), white space and line breaks.
+   - Fills: background colors, gradients (type, angle, stops), image fills (cover / contain / crop, position, never stretched), opacity, blend modes.
+   - Strokes: width on each side (a bottom-only divider is not a full border), color, dashes, inside / center / outside (border vs outline vs inset shadow), corner radius on each corner.
+   - Effects: every shadow (x, y, blur, spread, color, inset, how many), layer blur and background blur.
+   - Icons and images: all present, the right ones, their size, color and alignment; none broken.
+   - States: every state in the summary and every variant of the components used: hover, pressed / active, focus and focus-visible, disabled, selected / checked, visited links, open / closed, error, empty, loading. Each with its own colors, borders, shadows, icons and text, and the transition's duration and easing. Check them one by one: run verify_implementation on the frame with steps that reach the state (hover, click, focus, fill, press…); the elements in that state are then listed as differing from the default frame: compare their page values with the state's values in the summary / get_component (e.g. the hover background), not with the default. When a whole frame or variant shows the state (a modal open, a tab selected), verify against that frame instead.
+   - Interactions: every click, navigation, overlay / modal, scroll-to and link in the summary is wired: it goes to the right screen or route and opens the right modal. A link to a screen that isn't built yet still gets wired (to its route / URL, or a handler named after that screen) and goes in your final message, never left as a dead button. Clickable elements have cursor: pointer and are real buttons or links (reachable with Tab).
+   - Overflow and scrolling: content clipped where Figma clips it; scroll containers scroll in the right direction; sticky and fixed elements stay put; nothing spills out of its box or makes the page scroll sideways.
+   - The page: no broken images, no failed requests (fonts, images, styles), no errors in the console (verify_implementation lists them under "Page problems").
+   - Text styles: a text style's line height is laid out in whole pixels (16px at 140% is 22px): use the line heights the export gives, not your own conversion.
+   Fix what differs and verify again. In your final message, list anything you couldn't match and why.`;
+
 const INSTRUCTIONS = `openfig-mcp reads Figma .fig files locally (no Figma API token) and returns design data ready for implementation.
 Typical workflow:
 1. list_frames → pick the screen/frame (ids look like "1:234"; Figma URLs with node-id also work).
@@ -107,13 +123,13 @@ Typical workflow:
    Page behind a login, or needing a backend or data you don't have? Call get_preview_harness with the frame and the component that implements it. It gives a blueprint to start from: a worked React example (Vite or esbuild) that renders that one component at the frame's size, with providers / props / mocks files. It's an example, not a requirement: extend it, adapt it to the project's framework or language (Vue, Svelte, Angular, Solid, Flutter web, server templates, Storybook stories…) or replace it with your own approach. Whatever you build only has to meet the harness contract: (a) it lives in <project>/.openfig-harness/ and doesn't change the app's code; (b) one command serves it in the foreground on a URL (pass both to verify_implementation as "command" and "target"); (c) the page renders the screen inside an element tagged data-figma-id="<frame id>" and sized like the frame; (d) login, backend and data are replaced with mocks (providers, props, network answers).
    For a state (a toggle on, a star filled, a hover), pass "steps" (click/hover/fill/press…) to reach it and the frame or variant that shows that state.
    verify_implementation compares every tagged element with Figma's geometry and computed styles (radius, background, border, shadow, opacity, text style) and the page's pixels with the design, and lists what is off. Fix the listed items from the exact data and verify again until it reports a match (or only differences you can explain, e.g. fonts not installed).
+   ${FINAL_CHECK}
 7. Fonts: the export includes every design font found locally (fonts.css + assets/fonts). A missing font never blocks the work: it falls back to a system font. Keep going.
 8. BEFORE YOU MARK THE IMPLEMENTATION COMPLETE: remove everything you added only for verification. Keep a list of every file you create or edit as you work. After the final verification, remove from your own changes every data-figma-id (and similar) attribute and every comment that mentions Figma, delete the preview harness folder (.openfig-harness) if you made one, and stop any process you started yourself. Then call finish_verification with that list of files: it stops the servers the tool started and reports any attribute or Figma comment still in those files (it changes nothing). Remove the ones you added, leave anything that was already in the code before your work, and call it again until it reports clean. Never mark the work complete with verification attributes, Figma comments, a harness or servers left behind.
 9. When you finish, tell the user: the UI library defaults you overrode (component, property, library default → Figma value, file changed) and any missing fonts (the response lists them with where to put the files).
-Link mode (beta, the server was configured with a Figma link instead of .fig files): the server fetches the file itself at start (its own browser window signs in with single sign-on and runs Save local copy). While it's still fetching, tools say so: wait and call again. If a tool says the file could not be fetched, or that a sign-in window is waiting for the user, or that the configuration is wrong, tell the user exactly what it says and stop until they confirm; don't look for other .fig files or work around it. After they have fixed a problem, call reload_figma_link.
 Long responses: a response that ends with "… TRUNCATED: characters X–Y of Z shown" continues; call read_more with the cursor it gives (and again with each new cursor) until it says it is the end, or open the full response file it names. Don't assume a truncated response is complete.
 Optional: render_frame returns a PNG for a quick visual overview; not needed to implement a frame.
-Other tools: get_outline (compact layer tree with sizes and positions), read_more, reload_figma_link, get_preview_harness, finish_verification, check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
+Other tools: get_outline (compact layer tree with sizes and positions), read_more, get_preview_harness, finish_verification, check_fonts, get_design_tokens (colors/typography/shadows/variables as CSS vars), list_components / get_component (variants + state CSS), search_nodes, get_prototype_flows, export_svg.`;
 
 const FINISH_NOTE = 'When the implementation matches (your last verification): remove the data-figma-id attributes and any Figma comments you added, delete the preview harness folder if you made one, then call finish_verification with the list of files you created or edited. It stops the servers started for verification and reports anything left; call it until it reports clean, before you mark the work complete.';
 
@@ -154,31 +170,7 @@ export function page({ id, text, file }, offset, max) {
 }
 
 export function createServer({ paths = [], cwd, maxChars } = {}) {
-  // Link mode (beta): a Figma link (args or OPENFIG_MCP_FIGMA_URL) instead of .fig files. Never both.
-  const links = [...new Set([...paths.filter(isLink), ...(process.env.OPENFIG_MCP_FIGMA_URL ? [process.env.OPENFIG_MCP_FIGMA_URL] : [])])];
-  const figPaths = paths.filter(p => !isLink(p));
-  let link = null, configError = null;
-  if (links.length) {
-    if (figPaths.length) configError = `The server was given both a Figma link (${links[0]}) and .fig files (${figPaths.join(', ')}). Use one or the other: a Figma link, or .fig files.`;
-    else if (links.length > 1) configError = `The server was given several Figma links (${links.join(', ')}). Use one link per server.`;
-    else {
-      try {
-        link = new FigmaLink(parseFigmaLink(links[0]), {
-          origin: process.env.OPENFIG_MCP_TEST_ORIGIN || undefined, // tests: a local fake Figma
-          headless: process.env.OPENFIG_MCP_TEST_HEADLESS === '1',
-          log: m => process.stderr.write(`[openfig-mcp] ${m}
-`),
-        });
-      } catch (e) { configError = `The Figma link in the configuration can't be used: ${e.message}`; }
-    }
-    if (configError) process.stderr.write(`[openfig-mcp] ${configError}
-`);
-    else {
-      link.start(); process.stderr.write(`[openfig-mcp] link mode (beta): fetching ${link.link.url}
-`);
-    }
-  }
-  const ws = new Workspace({ paths: figPaths, cwd });
+  const ws = new Workspace({ paths, cwd });
   /** The user's project folders: the client's workspace roots, else the working directory. */
   const projectDirs = () => (ws.roots.length ? ws.roots : [ws.cwd]);
   const limit = resolveMaxChars(maxChars);
@@ -197,22 +189,7 @@ export function createServer({ paths = [], cwd, maxChars } = {}) {
     } catch { /* client without roots support */ }
   }
   /** Open the file the call refers to. With no file and several candidates, pick the one containing `frame`. */
-  /** Link mode: the fresh .fig once fetched, or an error telling the agent what to tell the user. */
-  async function linkFile(file) {
-    if (configError) throw new Error(`${configError}
-Tell the user and stop: the MCP configuration has to be fixed and the server restarted.`);
-    const f = file && String(file).trim();
-    if (f && f !== link.link.input && f !== link.link.url) {
-      if (isLink(f)) throw new Error(`This server works from ${link.link.url}. To use another Figma file, change the link in the MCP configuration and restart the server. Tell the user and stop.`);
-      throw new Error(`This server works from the Figma link ${link.link.url}, so it can't also open .fig files ("${f}"). Use one or the other. Tell the user and stop.`);
-    }
-    const status = await link.wait(+(process.env.OPENFIG_MCP_LINK_WAIT_MS || 150000));
-    if (status === 'ready') return link.path;
-    if (status === 'failed') throw new Error(link.failureMessage());
-    throw new Error(link.runningMessage());
-  }
   async function open(file, frame) {
-    if (link || configError) return FigFile.open(await linkFile(file));
     await refreshRoots();
     try { return await FigFile.open(ws.resolve(file)); }
     catch (e) {
@@ -241,17 +218,7 @@ Tell the user and stop: the MCP configuration has to be fixed and the server res
     return { content: [{ type: 'text', text: page(r, offset, maxChars || limit) }] };
   }, { paged: true });
 
-  tool('reload_figma_link', 'Link mode (beta): fetch the configured Figma link again (after the user fixed a problem, e.g. signed in or got access, or to get the latest version).', {}, async () => {
-    if (configError) throw new Error(`${configError}
-Tell the user and stop.`);
-    if (!link) throw new Error('The server is not in link mode (it was not configured with a Figma link).');
-    if (link.status !== 'running') link.start();
-    return text(`Fresh copy: ${await linkFile()}`);
-  });
-
-  tool('list_fig_files', 'List the Figma .fig files available in the workspace (or passed on the command line). In link mode: the fetched copy of the linked file.', {}, async () => {
-    if (link || configError) return text(`Link mode (beta): ${link?.link.url || ''}
-File: ${await linkFile()}`);
+  tool('list_fig_files', 'List the Figma .fig files available in the workspace (or passed on the command line).', {}, async () => {
     await refreshRoots();
     const files = ws.discover();
     return text(files.length ? files.map(f => `- ${f}  (${(statSync(f).size / 1e6).toFixed(1)} MB)`).join('\n') : `No .fig files found under ${ws.searchDirs().join(', ')}`);
@@ -289,7 +256,7 @@ File: ${await linkFile()}`);
     const r = await f.getFrame(frame, { outDir, maxChars, textSizing, roots: ws.roots });
     const out = [r.summary];
     if (r.sections.length > 1) {
-      out.push(`## Top-level sections (call get_frame on an id to drill in)\n${r.sections.map(s => `- ${s.id} "${s.name}" (${s.type}, ${s.nodes} nodes) ${s.box}`).join('\n')}`);
+      out.push(`## Top-level sections (call get_frame on an id to drill in)\n${r.sections.map(s => `- ${s.id} "${s.name}" (${s.type}, ${s.nodes} nodes) ${s.box}${s.outside ? ' — outside the frame, clipped away in Figma: not visible, nothing to build' : ''}`).join('\n')}`);
     }
     if (includeHtml) {
       out.push(`## tokens.css\n\`\`\`css\n${r.tokensCss}\`\`\``);
@@ -328,7 +295,7 @@ File: ${await linkFile()}`);
   tool('verify_implementation', 'Verify your implementation against the Figma design. Opens the page (URL or .html file) in Edge/Chrome, compares every element tagged data-figma-id="<Figma id>" with the position and size Figma stored and its computed style with Figma\'s (corner radius, background, border, shadow, opacity, text color/size/weight/line height/letter spacing — catches UI-library defaults overriding the design), checks the text, and compares the page pixels with the design. Lists what is off. Call it at the end, fix, and call it again until it matches.', {
     file: fileArg, frame: frameArg,
     target: z.string().describe('Where your implementation runs: a URL (e.g. "http://localhost:5173/login") or a path to an .html file.'),
-    selector: z.string().optional().describe('CSS selector of the element that represents the frame (default: [data-figma-id="<frame id>"], else the first element in <body>).'),
+    selector: z.string().optional().describe('CSS selector of the element that represents `frame` (default: [data-figma-id="<frame id>"], else the first element in <body>). Positions are measured from this element\'s top-left corner, so it must be the element that matches `frame`: to check one part of the page, pass that part\'s Figma id as `frame` too (otherwise every position is off by the part\'s offset).'),
     tolerance: z.number().min(0).optional().describe('Allowed difference in px (default 0.5).'),
     waitMs: z.number().int().min(0).optional().describe('Extra time to wait after load (animations, data), in ms.'),
     steps: z.array(z.object({
@@ -339,7 +306,7 @@ File: ${await linkFile()}`);
       value: z.string().optional().describe('Text to type, for fill.'),
       key: z.string().optional().describe('Key for press, e.g. "Enter", "Escape", "ArrowDown".'),
       ms: z.number().int().min(0).max(30000).optional().describe('Time to wait, for wait.'),
-    })).optional().describe('Actions run after load and before comparing, to bring the page to the state this frame shows: e.g. to check a "starred" or "toggle on" frame, [{ "action": "click", "selector": "[data-figma-id=\\"12:34\\"]" }]; for a hover frame, a hover step. Pass the frame (or variant) that shows that state as `frame`.'),
+    })).optional().describe('Actions run after load and before comparing, to bring the page to the state this frame shows: e.g. to check a "starred" or "toggle on" frame, [{ "action": "click", "selector": "[data-figma-id=\\"12:34\\"]" }]; for a hover frame, a hover step. When a frame shows that state, pass it as `frame`; for one element\'s hover / pressed / focus state, either keep the screen\'s frame (that element is then listed as differing, and its page values should be the state\'s values from the summary / get_component), or pass the state\'s variant id as `frame` and the instance\'s element as `selector` (its layers are matched by name to the instance).'),
     outDir: z.string().optional().describe('Where to write implementation.png, design.png and diff.png (default: next to the frame export in the OS temp dir).'),
     command: z.string().optional().describe('Command that serves the target URL, e.g. "npm run dev". The tool starts it (in `cwd`) if the URL doesn\'t answer, keeps it running for every later verification and stops it when the MCP server exits. Use this instead of starting the dev server in a terminal yourself.'),
     cwd: z.string().optional().describe('Folder to run `command` in (default: the workspace folder).'),
@@ -356,6 +323,9 @@ File: ${await linkFile()}`);
     }
     const dir = outDir || join(exportRoot(), 'verify', String(frame).replace(/[^a-z0-9]+/gi, '-').slice(0, 60));
     const r = await verifyImplementation(f, frame, target, { selector, tolerance, waitMs, steps, outDir: dir });
+    // the complete lists (the response shows the largest differences first)
+    r.files.report = join(dir, 'report.md');
+    writeFileSync(r.files.report, verifyReport(r, { full: true }));
     const notes = [];
     if (served?.started) notes.push(`Started "${command}" (pid ${served.pid}) for this check; it stays up for the next verifications and stops when this MCP session ends.`);
     if (served?.reused) notes.push(`Reused the "${command}" server started earlier.`);
@@ -463,8 +433,9 @@ File: ${await linkFile()}`);
   }, async ({ file, component, outDir, maxChars = limit }) => {
     const f = await open(file, component);
     const doc = f.doc;
-    let node;
+    let node, sameName = [];
     try { node = f.findNode(component); } catch { node = null; }
+    { const q = component.toLowerCase(); sameName = doc.nodes.filter(n => (n.isStateGroup || (n.type === 'SYMBOL' && !doc.componentSet(n))) && n.name.toLowerCase() === q); }
     if (!node || !(node.isStateGroup || node.type === 'SYMBOL')) {
       const q = component.toLowerCase();
       const cands = doc.nodes.filter(n => (n.isStateGroup || (n.type === 'SYMBOL' && !doc.componentSet(n))) && n.name.toLowerCase() === q);
@@ -476,6 +447,8 @@ File: ${await linkFile()}`);
     for (const v of variants) conv.components.set(idOf(v), { name: doc.componentName(v), setId: idOf(node), symbolId: idOf(v), variant: doc.variantProps(v), uses: 0 });
     const states = variantStates(doc, conv);
     const lines = [`# Component "${node.name}" (${idOf(node)}) — ${variants.length} variant(s)${doc.isInternal(node) ? ' — from a library (internal canvas)' : ''}`];
+    // several components share this name: the one an instance uses is named by its id (data-component-id / spec.json component.id)
+    if (sameName.length > 1) lines.push(`Note: ${sameName.length} components are named "${node.name}": ${sameName.map(n => idOf(n)).join(', ')}. This is ${idOf(node)}; for the one an instance uses, call get_component with the id get_frame lists under "Components used".`);
     const props = {};
     for (const d of node.componentPropDefs || []) if (!d.isDeleted) props[d.name.replace(/#.*$/, '')] = d.type;
     if (Object.keys(props).length) lines.push(`Properties: ${Object.entries(props).map(([k, v]) => `${k} (${v})`).join(', ')}`);
@@ -522,7 +495,7 @@ File: ${await linkFile()}`);
       role: 'user', content: {
         type: 'text', text:
           `Implement the Figma frame "${frame}"${file ? ` from ${file}` : ''}${stack ? ` using ${stack}` : ' using this project\'s framework and conventions'}.\n` +
-          `1. Call get_frame for it. Build from its data — the summary and spec.json hold the exact values from the file (boxes, auto-layout, padding, gap, colors, typography, text, component props). Use the HTML reproduction only as a reference; it approximates a few effects CSS can't express.\n2. Reuse the exported assets (SVG icons, images, fonts) from the export folder. If the project has a theme (Tailwind theme, CSS variables, a theme object, token files), map each token in tokens.css to the theme key with the same value and use that key; add a key only for a value the theme lacks, and tell the user which ones you added.\n3. Build reusable components for repeated Figma components (see "Components used") and implement the hover/active/disabled states and animations listed in the summary.\n4. Use flexbox/grid layouts where the design uses auto-layout; keep exact spacing, sizes, colors and typography.\n5. If you use a UI library's components (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), check each one's defaults against the Figma values (radius, padding, height, gap, background, border, shadow, typography, icon size) and override every default that differs, in the project's own code (theme overrides, style props/classes or a local wrapper), never in node_modules or the library's files. Note each override.\n6. Put data-figma-id="<Figma id>" on the elements you build (the data-id values in the export): the frame root, sections, components and text. For library components, put it on the element that paints the component (e.g. the dialog's paper, not its outer wrapper). These tags are temporary: add nothing else for debugging. Don't mention Figma in comments (no "// Figma: …", "# figma", "<!-- Figma … -->"), class names or variable names.\n7. Call verify_implementation with this frame and the .html file, or the dev server URL plus command (e.g. "npm run dev") so the tool starts, reuses and stops the server itself — don't start servers in background terminals. If the page needs a login or a backend, call get_preview_harness with the frame and the component file and start from its blueprint (a React example): extend it, adapt it to this project's framework or language, or replace it with your own approach, as long as it meets the harness contract it gives (lives in .openfig-harness/, served by one foreground command, renders the screen in an element tagged with the frame id and sized like the frame, mocks instead of login/backend). Pass its target and command to verify_implementation. Fix everything verify_implementation lists (geometry and styles) using the exact data, and verify again until it reports a match.\n8. Before you mark the work complete: keep a list of every file you create or edit as you go; after the final verification remove the data-figma-id attributes and any Figma comments you added, delete the .openfig-harness folder if you made one, and stop any process you started yourself. Then call finish_verification with that list — it stops the servers started for verification and reports anything left in those files without changing anything. Remove what you added (keep what was there before) and call it again until it reports clean.\n9. When you finish, tell the user which UI library defaults you overrode (component, property, library default → Figma value, file changed) and, if the summary lists missing fonts, which fonts to add and where (keep the fallback meanwhile).`
+          `1. Call get_frame for it. Build from its data — the summary and spec.json hold the exact values from the file (boxes, auto-layout, padding, gap, colors, typography, text, component props). Use the HTML reproduction only as a reference; it approximates a few effects CSS can't express.\n2. Reuse the exported assets (SVG icons, images, fonts) from the export folder. If the project has a theme (Tailwind theme, CSS variables, a theme object, token files), map each token in tokens.css to the theme key with the same value and use that key; add a key only for a value the theme lacks, and tell the user which ones you added.\n3. Build reusable components for repeated Figma components (see "Components used") and implement the hover/active/disabled states and animations listed in the summary.\n4. Use flexbox/grid layouts where the design uses auto-layout; keep exact spacing, sizes, colors and typography.\n5. If you use a UI library's components (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), check each one's defaults against the Figma values (radius, padding, height, gap, background, border, shadow, typography, icon size) and override every default that differs, in the project's own code (theme overrides, style props/classes or a local wrapper), never in node_modules or the library's files. Note each override.\n6. Put data-figma-id="<Figma id>" on the elements you build (the data-id values in the export): the frame root, sections, components and text. For library components, put it on the element that paints the component (e.g. the dialog's paper, not its outer wrapper). These tags are temporary: add nothing else for debugging. Don't mention Figma in comments (no "// Figma: …", "# figma", "<!-- Figma … -->"), class names or variable names.\n7. Call verify_implementation with this frame and the .html file, or the dev server URL plus command (e.g. "npm run dev") so the tool starts, reuses and stops the server itself — don't start servers in background terminals. If the page needs a login or a backend, call get_preview_harness with the frame and the component file and start from its blueprint (a React example): extend it, adapt it to this project's framework or language, or replace it with your own approach, as long as it meets the harness contract it gives (lives in .openfig-harness/, served by one foreground command, renders the screen in an element tagged with the frame id and sized like the frame, mocks instead of login/backend). Pass its target and command to verify_implementation. Fix everything verify_implementation lists (geometry and styles) using the exact data, and verify again until it reports a match.\n   ${FINAL_CHECK}\n8. Before you mark the work complete: keep a list of every file you create or edit as you go; after the final verification remove the data-figma-id attributes and any Figma comments you added, delete the .openfig-harness folder if you made one, and stop any process you started yourself. Then call finish_verification with that list — it stops the servers started for verification and reports anything left in those files without changing anything. Remove what you added (keep what was there before) and call it again until it reports clean.\n9. When you finish, tell the user which UI library defaults you overrode (component, property, library default → Figma value, file changed) and, if the summary lists missing fonts, which fonts to add and where (keep the fallback meanwhile).`
       }
     }]
   }));

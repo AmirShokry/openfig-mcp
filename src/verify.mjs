@@ -30,7 +30,9 @@ function figmaStyle(doc, n, modes, conv) {
     const c = doc.paintColor(p, modes);
     return { r: Math.round((c.r ?? 0) * 255), g: Math.round((c.g ?? 0) * 255), b: Math.round((c.b ?? 0) * 255), a: +c.a.toFixed(3) };
   };
-  const fills = visible(n.fillPaints), strokes = visible(n.strokePaints);
+  // a fill / stroke style's paints are the source of truth (the layer keeps a copy that can be stale)
+  const fst = doc.styleRef?.(n.styleIdForFill), sst = doc.styleRef?.(n.styleIdForStrokeFill);
+  const fills = visible(fst?.fillPaints?.length ? fst.fillPaints : n.fillPaints), strokes = visible(sst?.fillPaints?.length ? sst.fillPaints : n.strokePaints);
   // an effect style is the source of truth (the layer keeps a copy that can be stale or empty)
   const est = doc.styleRef?.(n.styleIdForEffect);
   const fx = ((est?.effects?.length ? est.effects : n.effects) || []).filter(e => e.visible !== false);
@@ -46,7 +48,9 @@ function figmaStyle(doc, n, modes, conv) {
     st.fontWeight = n.fontName ? weightOf(n.fontName.style) : undefined;
     const lh = n.lineHeight;
     if (lh?.units === 'PIXELS') st.lineHeight = lh.value;
-    else if (lh?.units === 'PERCENT' && lh.value !== 100) st.lineHeight = n.fontSize * lh.value / 100;
+    // Figma rounds a relative line height to whole pixels
+    else if (lh?.units === 'PERCENT' && lh.value !== 100) st.lineHeight = Math.round(n.fontSize * lh.value / 100);
+    else if (lh?.units === 'RAW') st.lineHeight = Math.round(n.fontSize * lh.value);
     const ls = n.letterSpacing;
     st.letterSpacing = ls ? (ls.units === 'PERCENT' ? n.fontSize * ls.value / 100 : ls.value || 0) : 0;
   } else {
@@ -61,19 +65,38 @@ function figmaStyle(doc, n, modes, conv) {
 }
 
 /** Figma's box (x, y, w, h relative to the frame) for every layer, keyed by Figma id (incl. instance paths). */
+/** The layers' name paths from the root ("Content#0/Icon#0"; #n tells same-named siblings apart). */
+function namePaths(boxes) {
+  const out = new Map(), count = new Map();
+  for (const [id, b] of boxes) {
+    if (!b.parent) { out.set(id, ''); continue; }
+    const pp = out.get(b.parent); if (pp === undefined) continue;
+    const k = `${b.parent}|${b.name}`, i = count.get(k) || 0; count.set(k, i + 1);
+    out.set(id, `${pp}/${b.name}#${i}`);
+  }
+  return out;
+}
+/** The variant's boxes under the ids of the instance's layers with the same name path. */
+function byInstanceIds(variant, instance) {
+  const byPath = new Map([...namePaths(instance)].map(([id, p]) => [p, id]));
+  const out = new Map();
+  for (const [id, p] of namePaths(variant)) { const iid = byPath.get(p); if (iid) out.set(iid, variant.get(id)); }
+  return out;
+}
+
 function figmaBoxes(doc, node, ctx) {
   const conv = new Converter(doc);
   const { root, cleanup } = conv.materialize(node, ctx);
   const boxes = new Map();
   try {
-    const walk = (n, ox, oy, rotated, inherited) => {
+    const walk = (n, ox, oy, rotated, inherited, parent) => {
       const modes = doc.modesFrom(n, inherited);
       const t = n.transform || {};
       const isRoot = n === root;
       const x = isRoot ? 0 : ox + (t.m02 || 0), y = isRoot ? 0 : oy + (t.m12 || 0);
       const rot = rotated || (!isRoot && (Math.abs(t.m01 || 0) > 1e-3 || Math.abs(t.m10 || 0) > 1e-3 || (t.m00 ?? 1) < 0 || (t.m11 ?? 1) < 0));
-      boxes.set(n._fid, { x, y, w: n.size?.x || 0, h: n.size?.y || 0, type: n.type, name: n.name, rotated: rot, text: n.type === 'TEXT' ? n.textData?.characters : undefined, style: figmaStyle(doc, n, modes, conv) });
-      for (const c of doc.deck.getChildren(gid(n.guid))) walk(c, x, y, rot, modes);
+      boxes.set(n._fid, { x, y, w: n.size?.x || 0, h: n.size?.y || 0, type: n.type, name: n.name, rotated: rot, parent, hug: n.type === 'TEXT' && n.textAutoResize === 'WIDTH_AND_HEIGHT', text: n.type === 'TEXT' ? n.textData?.characters : undefined, style: figmaStyle(doc, n.type === 'TEXT' ? conv.wholeTextStyle(n) : n, modes, conv) });
+      for (const c of doc.deck.getChildren(gid(n.guid))) walk(c, x, y, rot, modes, n._fid);
     };
     walk(root, 0, 0, false, ctx?.modes || new Map());
   } finally { cleanup(); }
@@ -104,6 +127,13 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
   const browser = await chromium.launch({ executablePath: exe, headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: Math.max(W, 320), height: Math.max(H, 240) }, deviceScaleFactor: 1 });
+    // what the page itself reports: errors in the console, requests that fail (fonts, images, styles)
+    const errors = new Set(), failed = new Set();
+    const firstLine = s => String(s).split(/\r?\n/)[0];
+    page.on('pageerror', e => errors.add(firstLine(e.message)));
+    page.on('console', m => { if (m.type() === 'error') errors.add(firstLine(m.text())); });
+    page.on('requestfailed', q => failed.add(q.url()));
+    page.on('response', q => { if (q.status() >= 400) failed.add(`${q.url()} (${q.status()})`); });
     await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
     await page.evaluate(() => document.fonts?.ready);
     if (waitMs) await page.waitForTimeout(waitMs);
@@ -111,14 +141,28 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
     const sel = selector || (frameId && await page.$(`[data-figma-id="${frameId}"]`) ? `[data-figma-id="${frameId}"]` : (frameId && await page.$(`[data-id="${frameId}"]`) ? `[data-id="${frameId}"]` : 'body > *'));
     const rootEl = await page.$(sel);
     if (!rootEl) throw new Error(`No element matches "${sel}" on ${url}`);
-    const dom = await page.evaluate(s => {
-      const root = document.querySelector(s); const rb = root.getBoundingClientRect();
+    const dom = await page.evaluate(({ s, fw, fh }) => {
+      const root = document.querySelector(s); let rb = root.getBoundingClientRect();
+      // a frame whose content spills out of the element (a menu positioned below its trigger): when the
+      // element's box isn't the frame's size but the box around it and its visible content is, use that
+      let union = null;
+      if (Math.abs(rb.width - fw) > 1 || Math.abs(rb.height - fh) > 1) {
+        let l = rb.left, t = rb.top, r = rb.right, b = rb.bottom;
+        for (const e of root.querySelectorAll('*')) {
+          const q = e.getBoundingClientRect(), c = getComputedStyle(e);
+          if (q.width < 0.5 || q.height < 0.5 || c.visibility === 'hidden' || c.display === 'none' || +c.opacity === 0) continue;
+          l = Math.min(l, q.left); t = Math.min(t, q.top); r = Math.max(r, q.right); b = Math.max(b, q.bottom);
+        }
+        if (Math.abs(r - l - fw) <= 1 && Math.abs(b - t - fh) <= 1) { union = { x: l + scrollX, y: t + scrollY, width: r - l, height: b - t }; rb = { left: l, top: t, width: r - l, height: b - t }; }
+      }
       const px = (v, ref) => /%$/.test(v) ? parseFloat(v) * ref / 100 : parseFloat(v) || 0;
       // outer (non-inset, visible) shadows in a box-shadow list
       const outerShadow = v => v !== 'none' && v.split(/,(?![^(]*\))/).some(p => !/\binset\b/.test(p) && !/rgba\([^)]*,\s*0\)|transparent/.test(p));
       const tagged = [root, ...root.querySelectorAll('[data-figma-id], [data-id]')].filter(e => e.hasAttribute('data-figma-id') || e.hasAttribute('data-id'));
       const els = tagged.map(e => {
         const b = e.getBoundingClientRect(), cs = getComputedStyle(e), m = Math.min(b.width, b.height);
+        // an empty field shows its placeholder: that's the text Figma draws there
+        const ph = /^(input|textarea)$/i.test(e.tagName) && !e.value && e.placeholder ? getComputedStyle(e, '::placeholder') : null;
         const style = {
           radius: [cs.borderTopLeftRadius, cs.borderTopRightRadius, cs.borderBottomRightRadius, cs.borderBottomLeftRadius].map(v => Math.min(px(v.split(' ')[0], b.width), m / 2)),
           pill: [cs.borderTopLeftRadius, cs.borderTopRightRadius, cs.borderBottomRightRadius, cs.borderBottomLeftRadius].map(v => m > 0 && px(v.split(' ')[0], b.width) >= m / 2 - 0.01),
@@ -127,27 +171,69 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
           border: Math.max(...['Top', 'Right', 'Bottom', 'Left'].map(k => cs[`border${k}Style`] === 'none' ? 0 : parseFloat(cs[`border${k}Width`]) || 0), cs.outlineStyle === 'none' ? 0 : parseFloat(cs.outlineWidth) || 0),
           insetShadow: /\binset\b/.test(cs.boxShadow), textStroke: parseFloat(cs.webkitTextStrokeWidth) || 0,
           shadow: outerShadow(cs.boxShadow) || /drop-shadow/.test(cs.filter) || (cs.textShadow !== 'none' && outerShadow(cs.textShadow)),
-          opacity: +cs.opacity, color: cs.color, fontSize: parseFloat(cs.fontSize), fontWeight: +cs.fontWeight,
+          opacity: +cs.opacity, color: (ph || cs).color, fontSize: parseFloat(cs.fontSize), fontWeight: +cs.fontWeight,
           lineHeight: cs.lineHeight === 'normal' ? null : parseFloat(cs.lineHeight), letterSpacing: cs.letterSpacing === 'normal' ? 0 : parseFloat(cs.letterSpacing),
         };
         return { id: e.getAttribute('data-figma-id') || e.getAttribute('data-id'), x: b.left - rb.left, y: b.top - rb.top, w: b.width, h: b.height, transformed: cs.transform !== 'none', style };
       });
-      return { els, text: root.innerText, w: rb.width, h: rb.height };
-    }, sel);
-    const shot = await rootEl.screenshot();
+      const placeholders = [...root.querySelectorAll('input, textarea')].filter(e => !e.value && e.placeholder).map(e => e.placeholder);
+      return { els, text: [root.innerText, ...placeholders].join(' '), w: rb.width, h: rb.height, union, rootId: root.getAttribute('data-figma-id') || root.getAttribute('data-id') };
+    }, { s: sel, fw: node.size.x, fh: node.size.y });
+    const shot = dom.union ? await page.screenshot({ clip: dom.union, fullPage: true }) : await rootEl.screenshot();
     // geometry
-    const expected = figmaBoxes(fig.doc, node, ctx);
+    let expected = figmaBoxes(fig.doc, node, ctx), matchedOn = null;
+    // a component variant (e.g. its hover state) checked on an instance of that component: the page carries
+    // the instance's ids, so match the variant's layers to the instance's by their names
+    if (node.type === 'SYMBOL' && dom.rootId && !expected.has(dom.rootId) && !dom.els.some(e => expected.has(e.id))) {
+      try {
+        const inst = fig.locate(dom.rootId);
+        const sym = inst.node.type === 'INSTANCE' && fig.doc.node(gid(inst.node.overriddenSymbolID || inst.node.symbolData?.symbolID));
+        const set = s => s && (fig.doc.componentSet(s) || s);
+        if (sym && set(sym) === set(node)) { expected = byInstanceIds(expected, figmaBoxes(fig.doc, inst.node, inst.ctx)); matchedOn = dom.rootId; }
+      } catch { /* not an instance id: compare as is */ }
+    }
     const deviations = [], seen = new Set();
     let matched = 0, within = 0;
     for (const e of dom.els) {
       const b = expected.get(e.id);
       if (!b || b.rotated || e.transformed) continue;
       seen.add(e.id); matched++;
-      const err = Math.max(Math.abs(e.x - b.x), Math.abs(e.y - b.y), Math.abs(e.w - b.w), Math.abs(e.h - b.h));
+      // a zero-thickness line is drawn as thick as its stroke: compare its center line and length
+      const sw = Math.max(b.style?.border || 0, 1) + 1;
+      const err = b.h < 0.01 && e.h <= sw ? Math.max(Math.abs(e.x - b.x), Math.abs(e.y + e.h / 2 - b.y), Math.abs(e.w - b.w))
+        : b.w < 0.01 && e.w <= sw ? Math.max(Math.abs(e.x + e.w / 2 - b.x), Math.abs(e.y - b.y), Math.abs(e.h - b.h))
+          : Math.max(Math.abs(e.x - b.x), Math.abs(e.y - b.y), Math.abs(e.w - b.w), Math.abs(e.h - b.h));
       if (err <= tolerance) within++;
       else deviations.push({ id: e.id, name: b.name, type: b.type, err: +err.toFixed(2), figma: [b.x, b.y, b.w, b.h].map(v => +v.toFixed(2)), page: [e.x, e.y, e.w, e.h].map(v => +v.toFixed(2)) });
     }
     deviations.sort((a, b) => b.err - a.err);
+    // Browsers measure text a little differently from Figma (fractions vs Figma's whole-pixel hug widths,
+    // font versions): a hug-width text that differs only in width by a little, and boxes beside or around
+    // it that differ only horizontally by no more than those texts, are text measuring, not layout errors
+    const textDw = new Map();
+    for (const d of deviations) {
+      const b = expected.get(d.id); if (!b?.hug) continue;
+      const [fx, fy, fw, fh] = d.figma, [px, py, pw, ph] = d.page, dw = pw - fw;
+      if (Math.abs(dw) <= Math.max(2, fw * 0.02) && Math.abs(py - fy) <= tolerance && Math.abs(ph - fh) <= tolerance && Math.abs(px - fx) <= Math.abs(dw) + tolerance) textDw.set(d.id, Math.abs(dw));
+    }
+    const noise = new Set(textDw.keys());
+    if (textDw.size) {
+      // the text differences inside each layer's subtree
+      const inside = new Map();
+      for (const [id, dw] of textDw) for (let p = expected.get(id)?.parent; p; p = expected.get(p)?.parent) inside.set(p, (inside.get(p) || 0) + dw);
+      for (const d of deviations) {
+        if (noise.has(d.id)) continue;
+        const b = expected.get(d.id), [fx, fy, fw, fh] = d.figma, [px, py, pw, ph] = d.page;
+        if (Math.abs(py - fy) > tolerance || Math.abs(ph - fh) > tolerance) continue;
+        // a row shifts by the texts before it: the texts in this layer and its three nearest ancestors (up to 6px)
+        let most = inside.get(d.id) || 0;
+        for (let p = b?.parent, k = 0; p && k < 3; p = expected.get(p)?.parent, k++) most = Math.max(most, inside.get(p) || 0);
+        const allowance = Math.min(6, most) + tolerance;
+        if (Math.abs(px - fx) <= allowance && Math.abs(pw - fw) <= allowance) noise.add(d.id);
+      }
+    }
+    const textMeasuring = deviations.filter(d => noise.has(d.id));
+    for (let i = deviations.length - 1; i >= 0; i--) if (noise.has(deviations[i].id)) deviations.splice(i, 1);
     // styles: what the browser computes vs what Figma has (catches UI-library defaults winning over the design)
     const styleDiffs = [];
     let styled = 0;
@@ -162,7 +248,9 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
     // text present
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const pageText = norm(dom.text);
-    const missingText = [...expected.values()].filter(b => b.type === 'TEXT' && b.text?.trim() && !pageText.includes(norm(b.text).slice(0, 60))).map(b => b.text.slice(0, 60));
+    // texts entirely outside the frame are clipped away in Figma: nothing to show
+    const inFrame = b => b.x < W && b.y < H && b.x + b.w > 0 && b.y + b.h > 0;
+    const missingText = [...expected.values()].filter(b => b.type === 'TEXT' && b.text?.trim() && inFrame(b) && !pageText.includes(norm(b.text).slice(0, 60))).map(b => b.text.slice(0, 60));
     // pixels vs the render from Figma's geometry
     const design = PNG.sync.read(await svgToPng(await nodeToSvg(fig.doc, node, { ctx }), { scale: 1 }));
     const img = PNG.sync.read(shot);
@@ -186,9 +274,15 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       writeFileSync(files.diff = join(outDir, 'diff.png'), PNG.sync.write(diff));
     }
     const tagged = dom.els.filter(e => expected.has(e.id)).length;
+    const pageInfo = await page.evaluate(() => ({
+      broken: [...document.images].filter(i => i.complete && !i.naturalWidth && i.getAttribute('src')).map(i => i.getAttribute('src')),
+      sideways: document.documentElement.scrollWidth > innerWidth + 1 ? document.documentElement.scrollWidth : null,
+    }));
+    const problems = { errors: [...errors].slice(0, 10), failed: [...failed].map(u => u.replace(/^file:\/\/\/?/, '')).slice(0, 10), broken: [...new Set(pageInfo.broken)].slice(0, 10), sideways: pageInfo.sideways };
     return {
-      url, selector: sel, steps: stepsRun, frame: { id: frameId || ref, name: node.name, size: [node.size.x, node.size.y] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
-      geometry: { tagged, compared: matched, withinTolerance: within, tolerance, deviations },
+      problems,
+      url, selector: sel, steps: stepsRun, matchedOn, frame: { id: frameId || ref, name: node.name, size: [node.size.x, node.size.y] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
+      geometry: { tagged, compared: matched, withinTolerance: within, tolerance, deviations, textMeasuring },
       styles: { compared: styled, deviations: styleDiffs },
       missingText, pixels: { similarity, differingPct: +(100 * bad / (design.width * design.height)).toFixed(2) }, files,
     };
@@ -281,28 +375,41 @@ export function styleDiff(f, p, tolerance = 0.5) {
 }
 
 /** Human/agent-readable report. */
-export function verifyReport(r) {
+export function verifyReport(r, { full = false } = {}) {
+  const cap = n => (full ? Infinity : n);
+  const more = n => `…and ${n} more${r.files?.report ? ` (all of them: ${r.files.report})` : ''}`;
   const L = [`# Verification of "${r.frame.name}" (${r.frame.id}) against ${r.url}`, ''];
   if (r.steps?.length) L.push(`- Compared after: ${r.steps.join(' → ')}`);
+  if (r.matchedOn) L.push(`- The component variant's layers were matched by name to the instance ${r.matchedOn} on the page`);
   L.push(`- Frame size: Figma ${r.frame.size.map(v => +v.toFixed(2)).join('×')}, page ${r.page.size.join('×')} ${r.page.sizeOk ? '✓' : '✗'}`);
   L.push(`- Elements tagged with data-figma-id: ${r.geometry.tagged}${r.geometry.tagged ? '' : ' — tag your elements with the Figma ids (data-figma-id="…", see spec.json / data-id in the export) so they can be checked'}`);
-  L.push(`- Geometry: ${r.geometry.withinTolerance}/${r.geometry.compared} within ${r.geometry.tolerance}px of Figma`);
+  L.push(`- Geometry: ${r.geometry.withinTolerance}/${r.geometry.compared} within ${r.geometry.tolerance}px of Figma${r.geometry.textMeasuring?.length ? `; ${r.geometry.textMeasuring.length} more differ only by how the browser measures text (hug-width texts up to 2px, and the boxes beside / around them by no more than that: expected with real fonts, nothing to fix${r.files?.report ? `, listed in ${r.files.report}` : ''})` : ''}`);
   L.push(`- Pixels vs the design: similarity ${r.pixels.similarity} (1 = identical), ${r.pixels.differingPct}% of pixels differ visibly${r.files.diff ? ` — diff image: ${r.files.diff} (red = different)` : ''}`);
   L.push(`- Styles: ${r.styles.compared - r.styles.deviations.length}/${r.styles.compared} tagged elements render with Figma's radius, background, border, shadow, opacity and text style`);
-  if (r.missingText.length) L.push(`- Text missing from the page: ${r.missingText.slice(0, 15).map(t => `"${t}"`).join(', ')}${r.missingText.length > 15 ? ` …+${r.missingText.length - 15}` : ''}`);
+  if (r.missingText.length) L.push(`- Text missing from the page: ${r.missingText.slice(0, cap(15)).map(t => `"${t}"`).join(', ')}${r.missingText.length > cap(15) ? ` …+${r.missingText.length - 15}` : ''}`);
+  const pr = r.problems || {};
+  const pageProblems = [
+    ...(pr.broken || []).map(u => `broken image: ${u}`), ...(pr.failed || []).map(u => `failed request: ${u}`),
+    ...(pr.errors || []).map(e => `console error: ${e}`), ...(pr.sideways ? [`the page scrolls sideways (${pr.sideways}px wide content)`] : []),
+  ];
+  if (pageProblems.length) L.push('', '## Page problems', ...pageProblems.map(x => `- ${x}`));
   if (r.geometry.deviations.length) {
     L.push('', `## Elements off by more than ${r.geometry.tolerance}px (largest first)`, '| id | layer | Figma x,y,w,h | page x,y,w,h | off by |', '|---|---|---|---|---|');
-    for (const d of r.geometry.deviations.slice(0, 40)) L.push(`| ${d.id} | ${d.type} "${String(d.name).slice(0, 40)}" | ${d.figma.join(', ')} | ${d.page.join(', ')} | ${d.err}px |`);
-    if (r.geometry.deviations.length > 40) L.push(`…and ${r.geometry.deviations.length - 40} more`);
+    for (const d of r.geometry.deviations.slice(0, cap(40))) L.push(`| ${d.id} | ${d.type} "${String(d.name).slice(0, 40)}" | ${d.figma.join(', ')} | ${d.page.join(', ')} | ${d.err}px |`);
+    if (r.geometry.deviations.length > cap(40)) L.push(more(r.geometry.deviations.length - 40));
   }
   if (r.styles.deviations.length) {
     L.push('', '## Styles that differ from Figma', '| id | layer | property | Figma | page |', '|---|---|---|---|---|');
     let rows = 0;
-    for (const s of r.styles.deviations) for (const [prop, fv, pv] of s.diffs) if (rows++ < 60) L.push(`| ${s.id} | ${s.type} "${String(s.name).slice(0, 40)}" | ${prop} | ${fv} | ${pv} |`);
-    if (rows > 60) L.push(`…and ${rows - 60} more`);
+    for (const s of r.styles.deviations) for (const [prop, fv, pv] of s.diffs) if (rows++ < cap(60)) L.push(`| ${s.id} | ${s.type} "${String(s.name).slice(0, 40)}" | ${prop} | ${fv} | ${pv} |`);
+    if (rows > cap(60)) L.push(more(rows - 60));
     L.push('', UI_LIBRARY_NOTE);
   }
-  const done = r.page.sizeOk && r.geometry.tagged > 0 && !r.geometry.deviations.length && !r.styles.deviations.length && !r.missingText.length && r.pixels.differingPct < 1;
+  if (full && r.geometry.textMeasuring?.length) {
+    L.push('', '## Differences from text measuring only (not errors)', '| id | layer | Figma x,y,w,h | page x,y,w,h |', '|---|---|---|---|');
+    for (const d of r.geometry.textMeasuring) L.push(`| ${d.id} | ${d.type} "${String(d.name).slice(0, 40)}" | ${d.figma.join(', ')} | ${d.page.join(', ')} |`);
+  }
+  const done = r.page.sizeOk && r.geometry.tagged > 0 && !r.geometry.deviations.length && !r.styles.deviations.length && !r.missingText.length && !pageProblems.length && r.pixels.differingPct < 1;
   L.push('', done ? 'Result: matches the design.' : 'Result: fix the items above (use the exact values from get_frame / spec.json), then verify again.');
   return L.join('\n');
 }

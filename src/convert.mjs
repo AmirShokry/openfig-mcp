@@ -36,6 +36,8 @@ function figBox(n) {
  * differs from that (Figma rules CSS can't express, e.g. how a zero-width divider takes space), add
  * the exact difference as a margin so every child lands where Figma put it.
  */
+const PADDING_NOTE = "Figma's padding is larger than the frame: Figma keeps the frame's fixed size and aligns the content inside it; the padding is reduced so the content lands where Figma puts it";
+
 function alignToFigma(parent, children) {
   const mode = parent.stackMode;
   if ((mode !== 'HORIZONTAL' && mode !== 'VERTICAL') || parent.stackWrap === 'WRAP') return;
@@ -43,6 +45,7 @@ function alignToFigma(parent, children) {
   const pos = H ? 'x' : 'y', size = H ? 'w' : 'h', side = H ? 'margin-left' : 'margin-top';
   const start = H ? fin(parent.stackHorizontalPadding) : fin(parent.stackVerticalPadding);
   let gap = fin(parent.stackSpacing);
+  let overflow = false;
   let startAligned = !parent.stackPrimaryAlignItems || parent.stackPrimaryAlignItems === 'MIN';
   if (/^SPACE_/.test(parent.stackPrimaryAlignItems || '')) {
     // Figma "auto" spacing = CSS space-between, except: one item is centered by Figma (CSS: start), and
@@ -51,7 +54,7 @@ function alignToFigma(parent, children) {
     const end = H ? fin(parent.stackPaddingRight ?? parent.stackHorizontalPadding) : fin(parent.stackPaddingBottom ?? parent.stackVerticalPadding);
     const free = fin(H ? parent.size?.x : parent.size?.y) - start - end - flow.reduce((a, c) => a + c._fig[size], 0);
     if (flow.length > 1 && free >= 0) return; // browser distributes the space like Figma
-    gap = 0; startAligned = true;
+    gap = 0; startAligned = true; overflow = flow.length > 1;
   }
   let prev = null;
   for (const c of children) {
@@ -66,6 +69,7 @@ function alignToFigma(parent, children) {
     }
     prev = c._fig;
   }
+  return overflow ? 'overflow' : undefined;
 }
 
 /**
@@ -400,8 +404,8 @@ export class Converter {
       };
       const H = n.stackMode === 'HORIZONTAL';
       const fx = fit(w, pl, pr, H ? n.stackPrimaryAlignItems : n.stackCounterAlignItems), fy = fit(h, pt, pb, H ? n.stackCounterAlignItems : n.stackPrimaryAlignItems);
-      if (fx) { [pl, pr] = fx; css['/* padding */'] = `Figma's padding is larger than the frame; reduced so the content lands where Figma puts it`; }
-      if (fy) { [pt, pb] = fy; css['/* padding */'] = `Figma's padding is larger than the frame; reduced so the content lands where Figma puts it`; }
+      if (fx) { [pl, pr] = fx; css['/* padding */'] = PADDING_NOTE; }
+      if (fy) { [pt, pb] = fy; css['/* padding */'] = PADDING_NOTE; }
       const tok = (k, v, fitted) => (!fitted && cm[k]) || `${r2(v)}px`;
       if (pt || pr || pb || pl) css.padding = [tok('STACK_PADDING_TOP', pt, fy), tok('STACK_PADDING_RIGHT', pr, fx), tok('STACK_PADDING_BOTTOM', pb, fy), tok('STACK_PADDING_LEFT', pl, fx)].join(' ');
       const jc = { MIN: null, CENTER: 'center', MAX: 'flex-end', SPACE_EVENLY: 'space-between', SPACE_BETWEEN: 'space-between', SPACE_AROUND: 'space-around', SPACE_EVENLY_CSS: 'space-evenly' }[n.stackPrimaryAlignItems];
@@ -484,7 +488,19 @@ export class Converter {
     }
     // A layer without a fill casts its shadow from its content's shape, not its box (Figma follows the
     // children's alpha): CSS box-shadow would draw a rectangle, filter: drop-shadow follows the content
-    const hasFill = (n.fillPaints || []).some(p => p.visible !== false && (p.opacity ?? 1) > 0);
+    // ...unless the layer clips its content and a filled child covers it whole: then the content's shape
+    // is the box, and box-shadow is exact (and keeps the shadow's spread, which drop-shadow can't draw)
+    const filled = x => (x.fillPaints || []).some(p => p.visible !== false && (p.opacity ?? 1) > 0);
+    const clips = CONTAINERS.has(n.type) && n.type !== 'SECTION' && n.type !== 'GROUP' && n.frameMaskDisabled !== true && !n.resizeToFit;
+    const covered = () => clips && this.doc.children(n).some(c => {
+      const t = c.transform || {};
+      const opaque = (c.fillPaints || []).some(p => p.visible !== false && (p.opacity ?? 1) >= 0.99 && (p.type === 'IMAGE' || (p.type === 'SOLID' && (p.color?.a ?? 1) >= 0.99)) && (!p.blendMode || p.blendMode === 'NORMAL'));
+      if (c.visible === false || !opaque || Math.abs(t.m01 || 0) > 1e-3 || Math.abs(t.m10 || 0) > 1e-3 || (t.m00 ?? 1) < 0 || (t.m11 ?? 1) < 0) return false;
+      const x = t.m02 || 0, y = t.m12 || 0;
+      return x <= 0.01 && y <= 0.01 && x + (c.size?.x || 0) >= (n.size?.x || 0) - 0.01 && y + (c.size?.y || 0) >= (n.size?.y || 0) - 0.01
+        && (c.opacity ?? 1) >= 1 && !((c.cornerRadius || 0) > 0 && !(x < -0.01 || y < -0.01));
+    });
+    const hasFill = filled(n) || (fx['box-shadow'] && covered());
     if (fx['box-shadow'] && !hasFill && n.type !== 'TEXT') {
       const drops = (est?.effects?.length ? est.effects : n.effects || []).filter(e => e.visible !== false && e.type === 'DROP_SHADOW')
         .map(e => `drop-shadow(${r2(e.offset?.x || 0)}px ${r2(e.offset?.y || 0)}px ${r2((e.radius || 0) / 2)}px ${(e.colorVar && this.tokens.aliasVar(e.colorVar)) || cssColor(e.color)})`);
@@ -617,6 +633,13 @@ export class Converter {
 
   /** When one style override covers the whole text (e.g. a Link's underline), it is the node's style. */
   wholeTextStyle(n) {
+    // a linked text style is the source of truth: the layer keeps a copy of its fields that can be stale
+    // (e.g. a button label still "Bold" while its style, and Figma's own layout, are Regular)
+    if (n.styleIdForText && this.doc.styleRef(n.styleIdForText)) {
+      const { fields } = this.runStyle({ styleIdForText: n.styleIdForText });
+      delete fields.styleIdForText;
+      if (Object.keys(fields).some(k => JSON.stringify(fields[k]) !== JSON.stringify(n[k]))) n = { ...n, ...fields };
+    }
     const td = n.textData, ids = td?.characterStyleIDs;
     if (!ids?.length || !td.styleOverrideTable?.length) return n;
     const len = [...(td.characters || '')].length;
@@ -694,12 +717,35 @@ export class Converter {
     if ((n.strokePaints || []).some(shows) && Math.max(...this.strokeSides(n).sides) > 0) return true;
     if ((n.effects || []).some(e => e.visible !== false)) return true;
     if (n.stackMode && n.stackMode !== 'NONE' && kids.length >= 2) return true;
+    // an interactive component whose other states paint a box (an icon button, transparent at rest, with a
+    // hover background): kept as a box too, so the state's background, padding and radius have an element
+    if (n.type === 'INSTANCE' && this.paintsInOtherState(n)) return true;
+    // a plain frame / group around one plain shape that covers it (a colour swatch): the shape itself,
+    // drawn with CSS like a bare shape would be
+    if ((n.type === 'FRAME' || n.type === 'GROUP') && kids.length === 1) {
+      const k = kids[0];
+      const covers = k.size && k.size.x >= n.size.x - 1 && k.size.y >= n.size.y - 1;
+      const plain = ['ELLIPSE', 'RECTANGLE', 'ROUNDED_RECTANGLE'].includes(k.type) && !k.arcData?.innerRadius && (k.arcData ? Math.abs((k.arcData.endingAngle ?? 0) - (k.arcData.startingAngle ?? 0)) >= 2 * Math.PI - 1e-3 || (k.arcData.endingAngle === undefined) : true);
+      const paints = (k.fillPaints || []).some(p => shows(p) && p.type !== 'IMAGE') || ((k.strokePaints || []).some(shows) && Math.max(...this.strokeSides(k).sides) > 0);
+      if (covers && plain && paints && !k.mask && !(k.effects || []).some(e => e.visible !== false && /BLUR/.test(e.type))) return true;
+    }
     if ((n.type === 'FRAME' || n.type === 'GROUP') && kids.length >= 2) {
       const bg = kids[0];
       const covers = bg.size && bg.size.x >= n.size.x - 1 && bg.size.y >= n.size.y - 1;
       if (covers && ['ELLIPSE', 'RECTANGLE', 'ROUNDED_RECTANGLE'].includes(bg.type) && (bg.fillPaints || []).some(shows)) return true;
     }
     return false;
+  }
+  paintsInOtherState(n) {
+    const sym = this.doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID));
+    const set = sym && this.doc.componentSet(sym);
+    if (!set) return false;
+    const variants = this.doc.children(set).filter(v => v.type === 'SYMBOL');
+    // only components with prototype states (hover / press / click between variants)
+    if (!variants.some(v => v.prototypeInteractions?.length)) return false;
+    const shows = p => p.visible !== false && (p.opacity ?? 1) > 0 && (p.type !== 'SOLID' || (p.color?.a ?? 1) > 0);
+    const same = v => Math.abs(v.size.x - sym.size.x) < 0.5 && Math.abs(v.size.y - sym.size.y) < 0.5;
+    return variants.some(v => v !== sym && same(v) && ((v.fillPaints || []).some(shows) || ((v.strokePaints || []).some(shows) && Math.max(...this.strokeSides(v).sides) > 0) || (v.effects || []).some(e => e.visible !== false)));
   }
   singleImage(n, kids) {
     if (kids.length) return null;
@@ -920,6 +966,16 @@ export class Converter {
       }
       spec.asset = this.assets.svg(n, pureInstance && !bake ? `sym:${spec.component.id}:${r2(n.size.x)}x${r2(n.size.y)}` : `node:${spec.id}:${ctx.levels.length}`, label, { raw, ctx, conv: this, bake: bake || undefined });
       spec.assetKind = 'svg';
+      // a straight line: say what it draws (the image is as thick as its stroke, centred on Figma's line)
+      const lineStrokes = n.type === 'LINE' ? (n.strokePaints || []).filter(p => p.visible !== false && (p.opacity ?? 1) > 0) : [];
+      if (lineStrokes.length === 1 && lineStrokes[0].type === 'SOLID' && n.strokeWeight > 0 && (!bake || Math.min(bake.w, bake.h) < 0.01 || bake.w <= n.strokeWeight + 0.01 || bake.h <= n.strokeWeight + 0.01)) {
+        let c = this.paint(lineStrokes[0], n.size?.x || 0, n.size?.y || 0);
+        const st = this.doc.styleRef(n.styleIdForStrokeFill);
+        if (st && !c.startsWith('var(')) c = `var(${this.tokens.styleVar(st)}, ${c})`;
+        const along = bake && bake.h > bake.w ? 'vertical' : 'horizontal';
+        const where = n.strokeAlign === 'INSIDE' ? 'below / right of' : n.strokeAlign === 'OUTSIDE' ? 'above / left of' : 'centred on';
+        spec.line = `${r2(n.strokeWeight)}px ${n.dashPattern?.length ? 'dashed' : 'solid'} ${c}: a ${along} line, the stroke ${where} Figma's line position`;
+      }
       // the SVG draws the layer's own fills/strokes/effects: on the <img> they would paint a box behind it;
       // and its content is inside the image: auto-layout padding on the <img> would only grow it
       for (const k of Object.keys(spec.style)) if (/^(background|outline|outline-offset|border.*|box-shadow|color|display|gap|row-gap|column-gap|padding.*|flex-direction|flex-wrap|justify-content|align-items|align-content|overflow)$/.test(k)) delete spec.style[k];
@@ -942,7 +998,7 @@ export class Converter {
       const c = this.build(k, layoutParent, childCtx, false, flow);
       if (c) { children.push(c); if (c.box?.position !== 'absolute') flow++; }
     }
-    alignToFigma(layoutParent, children);
+    if (alignToFigma(layoutParent, children) === 'overflow' && spec.style) spec.style['/* layout */'] = "the content is longer than this box: Figma's space-between then overlaps the items, the first at the start and the last ending at the end; the negative margin reproduces that (e.g. the last item pinned to the end)";
     if (children.length) spec.children = children;
     return spec;
   }

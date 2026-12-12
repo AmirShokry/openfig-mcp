@@ -60,6 +60,7 @@ export function toHtml(spec, { states = [], maxDepth = Infinity, collapsedNote =
       a.push(`data-component="${esc(s.component.name)}"`);
       if (s.component.variant) a.push(`data-variant="${esc(Object.entries(s.component.variant).map(([k, v]) => `${k}=${v}`).join(', '))}"`);
     }
+    if (s.line) a.push(`data-stroke="${esc(s.line)}"`);
     if (s.interactions) {
       // compact hints, e.g. data-on-click="NAVIGATE Dashboard (1:23)"; the full list is in spec.json / DESIGN.md
       const byTrigger = new Map();
@@ -138,7 +139,7 @@ export function statesToCss(states) {
       const suffix = path === '(root)' ? '' : ' ' + path.split(' > ').map(p => `[data-name="${cssStr(p.replace(/\[\d+\]$/, ''))}"]`).join(' ');
       if (changes['/* asset */']) {
         // an icon/image changes: CSS can't recolor an <img>; swap the file or inline the SVG with currentColor
-        out.push(`/*   ${(path || 'root').replace(/\*\//g, '* /')}: icon becomes ${changes['/* asset */']}${changes.color ? ` (color ${changes.color})` : ''} — inline the SVG with fill="currentColor" and set color, or swap the src */`);
+        out.push(`/*   ${(path || 'root').replace(/\*\//g, '* /')}: icon becomes ${changes['/* asset */']} (this export's file)${changes.color ? ` (color ${changes.color})` : ''} — inline the SVG with fill="currentColor" and set color, or swap the src */`);
         continue;
       }
       const decls = decl(changes).join('; ');

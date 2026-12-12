@@ -35,9 +35,15 @@ after(async () => { await client?.close(); if (out) rmSync(out, { recursive: tru
 test('exposes all tools and the implement_frame prompt', { skip }, async () => {
   const { tools } = await client.listTools();
   const names = tools.map(t => t.name).sort();
-  assert.deepEqual(names, ['check_fonts', 'export_svg', 'finish_verification', 'verify_implementation', 'get_component', 'get_design_tokens', 'get_frame', 'get_outline', 'get_preview_harness', 'get_prototype_flows', 'read_more', 'reload_figma_link', 'list_components', 'list_fig_files', 'list_frames', 'render_frame', 'search_nodes'].sort());
+  assert.deepEqual(names, ['check_fonts', 'export_svg', 'finish_verification', 'verify_implementation', 'get_component', 'get_design_tokens', 'get_frame', 'get_outline', 'get_preview_harness', 'get_prototype_flows', 'read_more', 'list_components', 'list_fig_files', 'list_frames', 'render_frame', 'search_nodes'].sort());
   const { prompts } = await client.listPrompts();
   assert.ok(prompts.some(p => p.name === 'implement_frame'));
+  // the last pass before the work is done: every element, computed values, every state
+  const { messages } = await client.getPrompt({ name: 'implement_frame', arguments: { frame: 'Login' } });
+  const promptText = messages[0].content.text;
+  assert.match(promptText, /FINAL CHECK/);
+  for (const k of ['vertical and horizontal gap', 'computed styles', 'hover, pressed / active, focus', 'visited links', 'shadow', 'decoration', 'Strokes']) assert.ok(promptText.includes(k), k);
+  assert.match(client.getInstructions() || '', /FINAL CHECK/);
 });
 
 test('finds the .fig file without being told', { skip }, async () => {

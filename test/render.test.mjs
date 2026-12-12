@@ -168,6 +168,23 @@ test('a style override covering the whole text applies to the node (Link underli
   assert.equal(conv.wholeTextStyle(partial), partial);
 });
 
+test('a linked text style wins over the layer\'s stale copy; relative line heights are whole pixels like Figma lays them out', { skip }, async () => {
+  const f = await open();
+  // the dialog's "View planned updates" label keeps "Inter Bold" on the layer; its text style (and Figma's layout) is Regular
+  const out = mkdtempSync(join(tmpdir(), 'openfig-ts-'));
+  try {
+    const r = await f.getFrame('227:18235', { outDir: out, render: false });
+    const html = readFileSync(join(out, 'index.html'), 'utf8'), css = readFileSync(join(out, 'styles.css'), 'utf8');
+    const cls = html.match(/<p class="(text-\d+)[^"]*"[^>]*>View planned updates</)[1];
+    const rule = css.match(new RegExp(`\\.${cls} \\{([^}]*)\\}`))[1];
+    assert.match(rule, /font-weight: 400/);
+    // 16px at 1.4 -> 22px (Figma: 5 lines in 110px), 24px at 1.2 -> 29px
+    assert.match(readFileSync(join(out, 'tokens.css'), 'utf8') + css, /line-height: 22px/);
+    assert.doesNotMatch(css, /line-height: 1\.4;/);
+    assert.ok(r);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
 test('search finds text set through component properties (instance paths that resolve)', { skip }, async () => {
   const f = await open();
   const hits = f.search('View planned updates');
@@ -228,6 +245,32 @@ test('verify_implementation lists UI-library style overrides (square, shadow-les
   } finally { rmSync(out, { recursive: true, force: true }); }
 });
 
+test('verify_implementation tells text measuring from layout errors, and reports page problems', { skip, timeout: 180000 }, async (t) => {
+  const { verifyImplementation, verifyReport, findBrowser } = await import('../src/verify.mjs');
+  if (!findBrowser()) return t.skip('no Edge/Chrome');
+  const { writeFileSync } = await import('fs');
+  const f = await open();
+  const out = mkdtempSync(join(tmpdir(), 'ofv-'));
+  try {
+    await f.getFrame('227:18235', { outDir: out });
+    const page = join(out, 'index.html');
+    // as an implementation would: hug-width texts measured by the browser (no pinned widths), the
+    // heading's text 3px lower (a real error), and an image that doesn't load
+    let html = readFileSync(page, 'utf8').replace(/(<p [^>]*style="[^"]*?); width: [\d.]+px(; height: [\d.]+px")/g, '$1$2');
+    html = html.replace(/(data-name="Text Heading"[^>]*style=")/, '$1top: 3px; ').replace('</body>', '<img src="assets/missing.png" alt=""></body>');
+    writeFileSync(page, html);
+    const r = await verifyImplementation(f, '227:18235', page);
+    const rep = verifyReport(r);
+    assert.ok(r.geometry.textMeasuring.length > 0, rep);
+    // nothing that moved vertically is put down to text measuring
+    for (const d of r.geometry.textMeasuring) assert.ok(Math.abs(d.page[1] - d.figma[1]) <= 0.5 && Math.abs(d.page[3] - d.figma[3]) <= 0.5, JSON.stringify(d));
+    assert.ok(r.geometry.deviations.some(d => d.name === 'Text Heading' && Math.abs(d.page[1] - d.figma[1] - 3) < 0.6), rep);
+    assert.ok(r.problems.broken.some(u => /missing\.png/.test(u)), rep);
+    assert.match(rep, /## Page problems\n- broken image: assets\/missing\.png/);
+    assert.match(rep, /differ only by how the browser measures text/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
 test('text width from Figma\'s glyph layout, and the icons inside instances named even without an Icon property', { skip }, async () => {
   const f = await open();
   const r = await f.getFrame('227:18235', { write: false, render: false });
@@ -237,13 +280,15 @@ test('text width from Figma\'s glyph layout, and the icons inside instances name
   assert.deepEqual(heading.textInk, { x: 0, width: 301.31, lines: 1 });
   for (const s of all.filter(s => s.textInk)) assert.ok(s.textInk.width > 0 && s.textInk.lines >= 1, s.id);
   // the dialog's close button is an Icon Button whose icon is set to "X"
-  assert.match(r.summary, /- Dialog Body ×1 — Type=Card — icons: Icon Button \(X\)/);
-  assert.match(r.summary, /- Tag ×\d+ — .* — icons: X/);
+  // (it's a control with a hover background, so a box around its X icon, not one flattened image)
+  assert.match(r.summary, /- Icon Button ×1 \([0-9:, ]+\) — Variant=Subtle, State=Default, Size=Small — icons: X$/m);
+  assert.match(r.html, /<button class="icon-button"[^>]*>\s*<img src="assets\/x[-\d]*\.svg"/);
+  assert.match(r.summary, /- Tag ×\d+ \([0-9:, ]+\) — .* — icons: X/);
   // icons are icon-sized SVGs by their component name: a checkbox lists its check mark, not itself
-  assert.match(r.summary, /- Checkbox Field ×\d+ — .* — icons: Check$/m);
+  assert.match(r.summary, /- Checkbox Field ×\d+ \([0-9:, ]+\) — .* — icons: Check$/m);
   assert.doesNotMatch(r.summary, /icons: [^\n]*\b(Checkbox|Vector|Line|Frame)\b/);
-  const body = all.find(s => s.component?.name === 'Dialog Body');
-  assert.deepEqual(body.component.icons, ['Icon Button (X)']);
+  const button = all.find(s => s.component?.name === 'Icon Button');
+  assert.deepEqual(button.component.icons, ['X']);
 });
 
 test('Google Fonts links only for families that are on Google Fonts', async () => {

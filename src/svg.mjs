@@ -125,6 +125,11 @@ export class SvgRenderer {
         if (!same && gid(raw.symbolData?.symbolID) !== gid(sym.guid) && n.fillGeometry === raw.fillGeometry) n = { ...n, fillGeometry: undefined, strokeGeometry: n.strokeGeometry === raw.strokeGeometry ? undefined : n.strokeGeometry };
       }
     }
+    // with a fill / stroke style, the style's paints are the source of truth: the layer's copy can be stale
+    // (e.g. avatars whose photo is a per-instance style: the copy still holds the component's photo)
+    const fs = this.doc.styleRef?.(n.styleIdForFill), ss = this.doc.styleRef?.(n.styleIdForStrokeFill);
+    if (fs?.fillPaints?.length && fs.fillPaints !== n.fillPaints) n = { ...n, fillPaints: fs.fillPaints };
+    if (ss?.fillPaints?.length && ss.fillPaints !== n.strokePaints) n = { ...n, strokePaints: ss.fillPaints };
     return { n, kids, childCtx };
   }
 
