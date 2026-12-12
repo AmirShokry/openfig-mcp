@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.4.3
+
+### Removed
+- **Link mode** (beta, 0.4.1–0.4.2): the server no longer takes a Figma link. It drove Figma's web app in
+  a browser window, which Figma's Acceptable Use Policy doesn't allow (programmatic access other than
+  through Figma's APIs). Removed with it: the `fetch`, `login` and `logout` commands, the
+  `reload_figma_link` tool and `OPENFIG_MCP_FIGMA_URL`, `OPENFIG_MCP_SSO_EMAIL`, `OPENFIG_MCP_BROWSER`.
+  Save the file with File > Save local copy in Figma and give the server the `.fig`. Profiles left by
+  link mode in `~/.openfig-mcp/browser-profile/` can be deleted.
+
+### Changed
+- Agent instructions and the `implement_frame` prompt end with a **final check** of every element against
+  the design, from what the browser computes (global CSS, resets and UI-library defaults included): gaps
+  and padding, sizes, every text's font, size, weight, line height, letter spacing, color, case,
+  decoration, lines and truncation, fills, strokes per side, shadows and blurs, icons, every state (hover,
+  pressed, focus, disabled, selected, visited…), every click and navigation, overflow and scrolling, and
+  the page's errors.
+
+### Fixed
+- Previews and verification drew a layer's stored copy of its fill instead of its fill style: avatars whose
+  photo is a per-instance style showed the component's photo (the same face repeated).
+- Verification reported every divider line as 2px off: a line's image is as thick as its stroke, and is
+  now compared by its center line and length.
+- A linked text style is the source of truth over the layer's copy of its fields: a button label whose
+  layer still said "Bold" (its style, and Figma's own layout, are Regular) was exported and verified as 700.
+- Relative line heights (140%, 1.4) are exported in whole pixels, as Figma lays them out (16px at 140% is
+  22px, not 22.4): multi-line text no longer drifts a few px. Verification compares them too (it skipped
+  unitless line heights).
+- Verification no longer reports texts that lie outside the frame (clipped away in Figma) as missing, and
+  reads an empty field's placeholder (its text and color) as the text Figma draws there.
+- A shadow on a frame without a fill, whose content covers it (a clipped page frame), keeps its spread: it
+  is a `box-shadow` (with the effect style's token) instead of a `drop-shadow`, which can't spread.
+- An interactive component that is transparent at rest but paints a box in another state (an icon button
+  with a hover background) is exported as a box around its icon, not one flattened image: its padding,
+  radius and state background have an element.
+- A plain frame around one plain shape (a colour swatch) is drawn with CSS like the bare shapes beside it,
+  not as an SVG.
+- Verification with `selector` measures and captures content that spills out of the element (a menu
+  below its trigger) when that is what matches the frame's size.
+- Verifying a component variant (e.g. its hover state) on an instance of that component matches the
+  variant's layers to the instance's ids by name (it compared nothing).
+
+### Added
+- Verification separates text measuring from layout errors: hug-width texts that the browser measures up
+  to 2px differently from Figma, and the boxes beside / around them that differ only horizontally by no
+  more than that, are listed apart ("expected with real fonts") and don't block a match.
+- Divider lines carry their stroke in `data-stroke` (weight, style, color, and where the stroke sits on
+  the line); a top-level section entirely outside a clipping frame is marked as not visible; a row whose
+  content overflows a space-between frame, and padding larger than its frame, carry a note saying what
+  the CSS reproduces.
+- `verify_implementation` lists page problems (console errors, failed requests, broken images, sideways
+  scrolling), and writes the complete lists of differences to `report.md` (the response shows the largest).
+- "Components used" in `get_frame` gives each component's id, and `get_component` notes when several
+  components share a name.
+
 ## 0.4.2
 
 ### Added
