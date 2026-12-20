@@ -1,5 +1,127 @@
 # Changelog
 
+## 0.4.4
+
+Agents tested on full designs (hover overlays beside the screen, a header whose menus are variants, three
+widths, a 1920×8014 page) built and verified the frame and stopped there. They missed what the design
+keeps outside the frame, and called a check "matched" after tagging a few sections. This release finds the
+states switched inside components, asks the agent to search the file for the rest of the screen, and
+verifies the result in the page the code is on, naming the CSS rule behind each style that differs.
+
+### Added
+- **Searching the file for the rest of the screen**: the instructions ask the agent to look for the same
+  screen at other widths or in other states (frames named like it) and for the parts drawn next to it on
+  the canvas, and to build what belongs. `list_frames` gives every frame's position (`@x,y`) and number of
+  prototype links, and lists groups and instances placed on the canvas too. `get_outline` shows each
+  layer's prototype links.
+- **States switched from inside a component**: a click on a layer inside an instance that changes the
+  whole component's variant (a "Product" dropdown inside the header that switches the header to "Product
+  Active") is now found. Before, only interactions on the component itself were. The summary gives each
+  state's trigger ids and the target variant's id, to `get_frame` for the state's layout.
+- **The CSS rule behind each style that differs**: `verify_implementation`'s style table has a "set by"
+  column with the rule the browser applied (`a { color: rgb(170, 59, 255) }` — `global.css:2`, inherited
+  from `:root { letter-spacing: 0.18px }` — `src/index.css:1`, the element's style attribute, the
+  browser's default). A global rule, a reset, a new project's starter CSS or a library's class overriding
+  the new code shows by name and file, also for CSS a dev server injects (Vite) or a CSS-in-JS library
+  adds.
+- **How much a check covered**: `verify_implementation` says how many of the layers it could check were
+  tagged (`Checked: 95 of the 99 layers`: texts, sections, painted boxes) and lists the untagged ones. Its
+  result is "matches the design" only when everything checkable was checked. A wrapper with the same box as
+  its tagged parent or child counts as checked.
+- **Where the pixels differ**: the differing regions, largest first, each named after the layer it is in.
+- **Sticky and fixed layers are checked by scrolling**: `verify_implementation` scrolls the page and reports a
+  layer Figma keeps in place (a sticky header, a fixed chat button) that scrolls away on the page. The
+  usual cause, a wrapper with `overflow: hidden` above a `position: sticky` header, didn't show in any
+  other check: the page looked right until it was scrolled.
+- **Missing fonts in verification**: the fonts the page can't draw are named. Pixel differences inside
+  texts drawn in a fallback font are counted apart, wherever the page draws them (a wider fallback's
+  overflow included), and don't fail the check.
+- **Agent skill** `implement-figma-design` for GitHub Copilot, Claude Code and other agents that read skills:
+  `npx openfig-mcp install-skill [dir] [--claude | --agents]`. It carries the workflow where the editor
+  doesn't pass the server's instructions to the model.
+- **Sample prompts** in `docs/prompts/`: a screen, a prototype flow, and checking and finishing an existing
+  implementation.
+- **What each instance changes** compared with its component. The summary's "Components used" lists, per
+  component, the changes its uses make and in how many of them (`Icon: stroke 6/6`, `Avatar: hidden 7/7`,
+  `Label: text 4/5`). A change most uses make is a prop of the component; a one-off belongs to that use.
+  spec.json gives each instance's changes with their values (`component.changes`: `Icon: stroke → #a6a6a6`).
+  Override records that only repeat the component's value aren't counted.
+- **`--max-files <n>`** (or `OPENFIG_MCP_MAX_FILES`): how many parsed `.fig` files stay in memory, the least
+  recently used one dropped first. Default 4. Before, every file opened stayed parsed for the life of the
+  server, and a parsed file can take a few hundred MB (100–400 MB measured on community files).
+
+### Changed
+- **Verification in the page the code is on**: the instructions, the skill, the prompt and the tool
+  descriptions tell the agent to verify the page its code was added to or changed on, as the app renders
+  it (global styles, layout, providers), not a copy of the screen, a test page or a component rendered
+  alone. A global rule, a UI library or a parent component can override the new code, and only the real
+  page shows it.
+- **`get_preview_harness` gives general instructions** for any framework or language: render the whole page
+  the screen is on, the way the app renders it, with only the login, backend and data mocked (the app's
+  entry started at the route with mocks loaded first, its dev server with a mock layer, or the stack's
+  preview tooling), plus the harness contract, a free port and the call to make. Before, it generated a
+  React harness (Vite or esbuild) that rendered the one component on its own, without the page around it.
+- **A text's style is checked where it is drawn**: when a tagged text's characters are drawn by elements
+  inside it (a link, a span), their computed style is compared. A global `a` or `span` rule recoloring
+  the text was missed before; the tagged element's own style counts only where it draws text itself.
+- **Figma links**: the instructions tell the agent to pass a link to the tools as it is, and never to open
+  or fetch it (the page needs a login and the words in a URL say nothing about the design). An id the file
+  doesn't have now says which file was searched, which Figma file the link is to, and what to do: pass the
+  frame's name if the user gave one, or ask for the right `.fig` or a fresh local copy.
+- **Instructions, tool descriptions and the `implement_frame` prompt** follow one loop:
+  1. read the frame and search the file for the rest of the screen;
+  2. build every part (a large frame section by section);
+  3. tag every text, section and painted box;
+  4. verify the frame, then each state, overlay and width, in the page the code is on;
+  5. do the final check, clean up and call `finish_verification`.
+
+  The tool descriptions carry the essentials too, for clients that don't show server instructions.
+- **Large frames**: when the HTML doesn't fit in the response, `get_frame` no longer inlines a collapsed
+  copy of it (a poor thing to build from). It lists the sections to `get_frame` one by one instead. A
+  wrapper that holds most of the frame is opened up into its children.
+- **Verification viewport**: overlays, sections and component states are checked in a window as wide as
+  the screen they belong to (the screen that opens the overlay, or one that uses the component, also
+  through other components). When the part is on several screens, the one holding the elements the call
+  names (selector, steps) is used: a state inside the mobile side menu is checked in a mobile window. The
+  height is a real window's (up to 800px, or the state's own height for a
+  full-width menu or modal), so `100vh` and fixed elements behave as in a browser. Before, the window was
+  the size of the part (the page scrolled sideways). For a component, it was the size of its component set.
+- **Component states checked on an instance** show that instance with the state's variant, the way Figma
+  changes an instance's variant. Before, a card's hover state was compared with the component's
+  placeholder content ("Item Name", "$3700"): missing texts and half the pixels different, which nothing
+  could fix. Now:
+  - the instance keeps its own texts, images, swapped icons and component property values, also those set
+    by an outer instance (a button inside a card);
+  - an override is kept only where both variants agree, as in Figma: a white label whose hover variant is
+    purple turns purple;
+  - Figma's auto layout is run again: a hover that makes the label smaller and the gap wider re-centers
+    the icon and the label, and a button that hugs its label shrinks with it. The layout engine
+    reproduces Figma's stored layout for every layer of the instances in the three test files (19,632 of
+    19,662 layers in all files tried, the others older layouts Figma kept);
+  - a header grows to its open menu's height.
+- A text drawn by the same element as its box (a button's label) is now explained in the untagged list:
+  wrap it in a `<span>` to tag it.
+- **Pixel comparison** is made after a light blur, so image resampling and anti-aliasing don't count as
+  differences (a perfect reproduction of a photo-heavy frame went from 1.9% differing to 0.01%). Where
+  the design is transparent (an overlay), it is laid over what the page shows behind it.
+
+### Fixed
+- **Letter spacing in percent** was rounded to two decimals of an em (10.5% → `0.11em`): 0.3px too wide per
+  letter on a 64px heading. It keeps four decimals now (`0.105em`).
+- **An auto-layout frame with no right or bottom padding set** got its left or top padding there instead,
+  in the CSS and the summary. Figma's own layout of such frames leaves nothing at that end: 41 elements of
+  a product-list frame were up to 21px off (now 135 of 135 in place).
+- **Output folders named after a node id** (`outDir: "export/43:448"`) failed on Windows (a colon isn't
+  allowed in a file name); the colon is replaced.
+- **Scroll-to links whose target was deleted** said "scrolls to undefined"; they now say the link has no
+  target.
+- **Gradients that change colour and alpha together** (e.g. #333 fading to transparent black) now look as
+  they do in Figma. Figma blends colour and alpha separately; CSS gradients blend them premultiplied, which
+  drew the middle up to 13 levels per channel off. Such a stretch now gets extra stops sampled the way Figma
+  blends. Gradients where only the colour or only the alpha changes are unchanged.
+- **Figma links to a layer inside an instance** (`node-id=I11-11510%3B7758-12316`, what "Copy link to
+  selection" gives for such a layer) are understood, as are `I11-11510;7758-12316` and `1%3A23`.
+
 ## 0.4.3
 
 ### Removed
