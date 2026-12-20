@@ -5,6 +5,15 @@ export const r2 = x => Math.round(x * 100) / 100;
 export const hex = h => Buffer.from(h).toString('hex');
 export const slug = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 export const NULL_GUID = 4294967295;
+/**
+ * A path the OS accepts: on Windows the characters it forbids in file names (the ":" of a node id like
+ * "43:448", and < > " | ? *) become "-". The drive ("C:\\") and UNC prefix are kept.
+ */
+export function safePath(p) {
+  if (process.platform !== 'win32' || !p) return p;
+  const m = String(p).match(/^([a-zA-Z]:[\\/]?|\\\\[^\\/]+[\\/][^\\/]+)?([\s\S]*)$/);
+  return (m[1] || '') + m[2].replace(/[<>:"|?*]/g, '-');
+}
 export const log = (...a) => process.stderr.write(`[openfig-mcp] ${a.join(' ')}\n`);
 
 const c255 = v => Math.round(Math.max(0, Math.min(1, v)) * 255);
@@ -26,15 +35,23 @@ export function fontWeight(style) {
   return 400;
 }
 
-/** Parse a Figma node reference: "1:23", "1-23", or a Figma URL containing node-id=1-23. */
+/**
+ * A Figma link, its node-id value, or an id spelled the way links spell it ("1-23", "1%3A23",
+ * "I1-2%3B3-4" for a layer inside an instance) -> the file's own spelling ("1:23", "I1:2;3:4").
+ * Anything else comes back unchanged (a frame name).
+ */
+export function normalizeRef(ref) {
+  const raw = String(ref ?? '').trim();
+  let s = raw.match(/node-id=([^&#\s]+)/i)?.[1] ?? raw;
+  if (/%3[ab]/i.test(s)) { try { s = decodeURIComponent(s); } catch {} }
+  return /^I?\d+[-:]\d+(;\d+[-:]\d+)*$/.test(s) ? s.replace(/-/g, ':') : raw;
+}
+
+/** A plain node id ("1:23") from any spelling normalizeRef reads; null otherwise. */
 export function parseNodeRef(ref) {
   if (!ref) return null;
-  const s = String(ref).trim();
-  const m = s.match(/node-id=(\d+)(?:-|:|%3A)(\d+)/i);
-  if (m) return `${m[1]}:${m[2]}`;
-  const m2 = s.match(/^([0-9]+)[:-]([0-9]+)$/);
-  if (m2) return `${m2[1]}:${m2[2]}`;
-  return null;
+  const s = normalizeRef(ref);
+  return /^\d+:\d+$/.test(s) ? s : null;
 }
 
 /** Sniff an image's extension from its first bytes. */

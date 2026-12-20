@@ -39,7 +39,20 @@ outlines, and the override-resolved component tree.
 
 > Use openfig to build `https://www.figma.com/design/…?node-id=12-345` as a Vue component.
 
-These are only examples: ask in your own words, for your own stack.
+These are only examples: ask in your own words, for your own stack. [docs/prompts](docs/prompts) has
+prompts for full designs (states, menus, overlays, several widths) that ask for the whole design, built and
+verified; each says what its sentences prevent, from what agents missed in test runs without them.
+
+4. Recommended: add the agent skill to the project:
+
+```sh
+npx openfig-mcp install-skill            # .github/skills/ (GitHub Copilot in VS Code)
+npx openfig-mcp install-skill --claude   # .claude/skills/ (Claude Code; VS Code reads it too)
+```
+
+   The agent loads it whenever you ask it to implement a Figma design. It carries the workflow (read the
+   frame's data, search the file for the rest of the screen, build every part, verify each one in the page
+   it is on, clean up) even where the editor doesn't pass the server's instructions to the model, and works as the `/implement-figma-design` command too.
 
 The file given in `args` is the default for every tool. Frames can be referenced by **name** (`"Login"`),
 **id** (`"12:345"`) or a **Figma URL** with `node-id`. Working with several files? Pass a folder
@@ -64,23 +77,25 @@ Claude Code: `claude mcp add openfig -- npx -y openfig-mcp ./design.fig`
 | Tool | What the agent gets |
 |---|---|
 | `list_fig_files` | `.fig` files in the workspace |
-| `list_frames` | pages → sections → screens / frames / component sets, with ids, sizes, prototype start points |
-| `get_frame` | **the main tool.** Summary (fonts, components + variants, tokens, `:hover`/`:active` states, auto-playing animations, navigation & modals) **plus** an HTML + CSS reproduction. Writes an export folder (below) |
+| `list_frames` | pages → sections → screens / frames / component sets / groups and instances on the canvas, with ids, sizes, positions on the canvas, the number of prototype links in each, prototype start points |
+| `get_frame` | **the main tool.** The summary (fonts, components + variants, tokens, the states of its components — `:hover`/`:active`, and click states such as a menu opening, each with the variant's id —, auto-playing animations, navigation & modals, the sections to build one by one) **plus** an HTML + CSS reproduction (for a large frame, in the files only: the agent builds it section by section). Writes an export folder (below) |
 | `render_frame` | optional PNG of any frame/node for a quick visual overview (not needed to implement: `get_frame` has the exact values) |
-| `get_outline` | a compact outline of a frame's layer tree, one line per layer: id, type, name, size and position in the frame, auto layout, component + variant + property values, the icons inside, and text (with its visible width when the box is wider). `depth` limits nesting |
+| `get_outline` | a compact outline of a frame's layer tree, one line per layer: id, type, name, size and position in the frame, auto layout, component + variant + property values, the icons inside, text (with its visible width when the box is wider), and each layer's prototype links. `depth` limits nesting |
 | `get_design_tokens` | color / text / effect styles **and Figma Variables (all modes, e.g. light/dark)** as CSS custom properties + typography classes, or JSON |
 | `list_components` | components & variant sets with their properties (`State=Hover`, `Size=lg`…) and usage counts |
 | `get_component` | every variant, the CSS diff between interactive states, HTML/CSS of the set |
 | `search_nodes` | find layers by name or text ("Sign in", "price") |
 | `get_prototype_flows` | flows and every click/hover/timer link between screens, overlays (modals), URLs |
 | `export_svg` | any icon / logo / vector as SVG |
-| `get_preview_harness` | blueprint for previewing a page behind a login or that needs a backend: a worked React example (Vite, or esbuild without Vite) of a harness that renders the one component at the frame's size with mock providers, props and network answers, with the frame id, size, port and paths filled in, plus the harness contract. The agent extends it, adapts it to any framework or language, or replaces it with its own approach, as long as the contract holds |
-| `finish_verification` | the agent's last step before it marks the work complete: stops every dev/preview server the tool started, and checks the files the agent created or edited (it passes the list it kept) for leftover `data-figma-id` (and similar) attributes and comments that mention Figma. Report only: it changes nothing, the agent removes what it added and calls it again until clean |
+| `get_preview_harness` | for a page behind a login or that needs a backend: general instructions (for any framework or language) to render the whole page the screen is on, the way the app renders it — global styles, layout, providers — with only the login, backend and data mocked, plus the harness contract, a free port and the `verify_implementation` call to make |
+| `finish_verification` | the agent's last step before it marks the work complete: stops every dev/preview server the tool started, checks the files the agent created or edited (it passes the list it kept) for leftover `data-figma-id` (and similar) attributes and comments that mention Figma. Report only: it changes nothing, the agent removes what it added and calls it again until clean |
 | `read_more` | continues a response that was truncated: takes the cursor given at its end and returns the next part |
 | `check_fonts` | the fonts a frame or file needs, the file found for each, and which are missing |
-| `verify_implementation` | **checks the agent's result against the design**: opens the page (an .html file, or a URL; with `command`, e.g. `npm run dev`, the tool starts that dev server itself, reuses it for later checks and stops it), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style (radius, background, border, shadow, opacity, typography — catches UI-library defaults overriding the design), checks the text, compares pixels with the design and writes a diff image. The agent calls it at the end and fixes what it lists. `steps` (click, hover, fill, press, check…) bring the page to a state first, e.g. a toggle on or a star filled, to compare with the frame that shows it |
+| `verify_implementation` | **checks the agent's result against the design, in the page it is on**: opens the page (an .html file, or a URL; with `command`, e.g. `npm run dev`, the tool starts that dev server itself, reuses it for later checks and stops it), compares every element tagged `data-figma-id="<id>"` with Figma's stored position, size and style as the browser computes it there (radius, background, border, shadow, opacity, typography; a text's style where it is drawn), names the CSS rule behind each value that differs (a global rule, a reset, a UI library's class), checks the text and fonts, compares pixels with the design and says where they differ (by layer), and writes a diff image. It says how much it could check (`Checked: 96 of the 99 layers`: texts, sections, painted boxes) and lists the untagged ones, so a few tags can't pass for a full check. The agent calls it at the end and fixes what it lists. `steps` (click, hover, fill, press, check…) bring the page to a state first, e.g. a menu open or a star filled, to compare with the variant or frame that shows it. Sticky and fixed layers are checked by scrolling |
 
-Plus an MCP prompt **`implement_frame`** (in VS Code: `/mcp.openfig.implement_frame`).
+Plus an MCP prompt **`implement_frame`** (in clients that offer MCP prompts, e.g. `/mcp.openfig.implement_frame`)
+and the **`implement-figma-design` agent skill** (`npx openfig-mcp install-skill`), which works where MCP
+prompts and server instructions don't reach the model.
 
 ### What `get_frame` writes
 
@@ -159,38 +174,51 @@ described precisely (trigger, effect, timing) for the agent to implement in the 
 
 ## How the agent works with it
 
-The server tells the agent (and the `implement_frame` prompt spells out) this workflow:
+The server tells the agent (and the `implement_frame` prompt and the agent skill spell out) this workflow:
 
+0. **Build everything the screen needs.** Everything `get_frame`'s summary lists is part of the work: the
+   states of its components (hover, a menu opening, a search field: variants drawn outside the frame), the
+   overlays and modals it opens, its links. The agent also searches the file for the rest of the screen:
+   the same screen at other widths or in other states (`list_frames` by name) and parts drawn next to it on
+   the canvas (`list_frames` gives every frame's position), and builds what belongs. A large frame is built
+   and verified section by section.
 1. **Build from the data, not from the picture or the HTML.** `get_frame`'s summary and `spec.json` hold the
    exact values from the file: every layer's box, auto-layout, padding, gap, colors, typography, text and
    component properties. The HTML reproduction matches Figma's layout and serves as a reference; a few
    Figma features have no exact CSS equivalent (angular/diamond gradients, gradient strokes, background
    blur, some blend modes) and are approximated there.
 2. **Tag the elements** it builds with the Figma ids: `data-figma-id="<id>"` (the `data-id` values in the
-   export).
+   export): every text, section and painted box. A check covers only what is tagged, and says so.
 3. **Override UI-library defaults that differ from the design.** When the project uses a component library
    (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), the agent compares each component's
    defaults with the Figma values (radius, padding, height, gap, background, border, shadow, typography,
    icon size) and overrides the ones that differ, for example a dialog that is square by default but
    rounded in Figma. Overrides go in the project's own code (theme overrides, style props/classes or a
    local wrapper component), never in `node_modules` or the library's files.
-4. **Verify at the end** with `verify_implementation`: the tool opens the running page, compares every
+4. **Verify every part, in the page it is on** with `verify_implementation`: the frame, then each state (with
+   steps that reach it: hover, click…), overlay and other width. The agent verifies the page its code was
+   added to, as the app renders it — with the app's global styles, layout and providers — not a copy or a
+   component rendered alone: a global rule, a reset, a UI library or a parent component can override the
+   new code, and only the real page shows it. The tool opens that page, compares every
    tagged element with Figma's stored geometry (default tolerance 0.5 px) and its computed style with
    Figma's (corner radius, background, border, shadow, opacity, text color, size, weight, line height and
-   letter spacing), checks the text and compares pixels with the design, then lists what is off. A style
-   difference on a library component usually means a library default is winning. The agent fixes those
+   letter spacing), checks the text and compares pixels with the design, then lists what is off. For each style that
+   differs it names the CSS rule the page's value comes from (`a { color: #646cff }` in `src/index.css`,
+   inherited from `:root`, a library's class), and a text's style is read where the text is drawn (a link
+   or span inside the tagged element included). A style difference on a library component usually means
+   a library default is winning. The agent fixes those
    items from the data and verifies again until it matches. For a dev server it passes the URL plus
    `command` (e.g. `npm run dev`): the tool starts the server once and reuses it for every check, so no
    background terminals pile up.
-   **Pages behind a login** (or that need a backend): the agent calls `get_preview_harness` and starts
-   from its blueprint, a worked React example (with Vite, reusing the project's config, plugins and
-   aliases; or with esbuild when there's no Vite) that renders just the component at the frame's size,
-   wrapped in the app's providers with mock values, with mock props and network answers. It's an example,
-   not a requirement: the agent extends it, adapts it to any framework or language, or replaces it (e.g.
-   with a Storybook story), as long as it meets the harness contract:
+   **Pages behind a login** (or that need a backend): the agent calls `get_preview_harness`, which says how
+   to render that whole page in a harness, in whatever framework or language the project uses: the app's
+   own page with its global styles, layout and providers, and only the login, backend and data mocked
+   (the app's entry started at the route with mocks loaded first, its dev server with a mock layer, or the
+   stack's preview tooling). Any way works if it meets the harness contract:
    - it lives in `.openfig-harness/` (deleted when done) and doesn't change the app's code;
    - one foreground command serves it on a URL (given to `verify_implementation`, which starts it);
-   - the screen renders inside an element tagged with the frame id and sized like the frame;
+   - it renders the whole page the screen is on, as the app does, with the screen's element tagged with
+     the frame id;
    - login, backend and data are replaced with mocks.
 5. **Cleans up before marking the work complete.** The agent keeps a list of the files it creates or
    edits. After the final verification it removes the `data-figma-id` attributes and any Figma comments it
@@ -269,6 +297,7 @@ fig.tokens().css;
 | Option | |
 |---|---|
 | `--max-chars <n>` / `OPENFIG_MCP_MAX_CHARS=<n>` | character budget for one tool response (default `100000`; `200k` style values work). See [Response size](#response-size) |
+| `--max-files <n>` / `OPENFIG_MCP_MAX_FILES=<n>` | how many parsed .fig files stay in memory (default `4`; the least recently used is dropped). A parsed file can take a few hundred MB: use `1` on a small machine with large files |
 | `OPENFIG_MCP_EXPORT_DIR=<dir>` | root folder for `get_frame` exports when no `outDir` is given (default: `<OS temp>/openfig-mcp`) |
 | `OPENFIG_MCP_FONT_DIRS=dir1;dir2` | extra folders searched for the design's font files (after `fonts/` next to the .fig and in the workspace). See [Fonts](#fonts) |
 

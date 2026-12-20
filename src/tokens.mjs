@@ -36,7 +36,9 @@ export function typographyCss(n) {
   // Figma "vertical trim" (cap height to baseline) -> CSS text-box trimming
   if (n.leadingTrim === 'CAP_HEIGHT') css['text-box'] = 'trim-both cap alphabetic';
   const ls = n.letterSpacing;
-  if (ls?.value) css['letter-spacing'] = ls.units === 'PERCENT' ? `${r2(ls.value / 100)}em` : `${r2(ls.value)}px`;
+  // a percentage is a fraction of the font size: 10.5% is 0.105em (two decimals, 0.11em, would add up to 0.3px
+  // per letter on a 64px heading)
+  if (ls?.value) css['letter-spacing'] = ls.units === 'PERCENT' ? `${+(ls.value / 100).toFixed(4)}em` : `${r2(ls.value)}px`;
   if (n.textCase && n.textCase !== 'ORIGINAL') css['text-transform'] = { UPPER: 'uppercase', LOWER: 'lowercase', TITLE: 'capitalize' }[n.textCase] || undefined;
   if (n.textDecoration && n.textDecoration !== 'NONE') {
     css['text-decoration'] = n.textDecoration === 'STRIKETHROUGH' ? 'line-through' : 'underline';

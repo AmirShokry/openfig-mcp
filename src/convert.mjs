@@ -11,6 +11,15 @@ export const AUTO_NAME = /^(frame|group|rectangle|ellipse|vector|line|star|polyg
 
 const fin = v => (Number.isFinite(v) ? v : 0);
 
+// ---- what an instance changes compared with its component (its own override records)
+const LAYOUT_FIELDS = ['stackHorizontalPadding', 'stackVerticalPadding', 'stackPaddingRight', 'stackPaddingBottom', 'stackSpacing', 'stackCounterSpacing', 'stackPrimaryAlignItems', 'stackCounterAlignItems', 'stackPrimarySizing', 'stackCounterSizing', 'stackChildAlignSelf', 'stackChildPrimaryGrow', 'stackPositioning', 'stackMode', 'stackWrap', 'minSize', 'maxSize'];
+const RADIUS_FIELDS = ['cornerRadius', 'rectangleCornerRadiiIndependent', 'rectangleTopLeftCornerRadius', 'rectangleTopRightCornerRadius', 'rectangleBottomLeftCornerRadius', 'rectangleBottomRightCornerRadius'];
+const STROKE_FIELDS = ['strokeWeight', 'strokeAlign', 'borderStrokeWeightsIndependent', 'borderTopWeight', 'borderRightWeight', 'borderBottomWeight', 'borderLeftWeight', 'dashPattern'];
+const TEXT_STYLE_FIELDS = ['fontName', 'fontSize', 'lineHeight', 'letterSpacing', 'textDecoration', 'textCase', 'paragraphSpacing', 'textAlignHorizontal'];
+const styleKey = ref => ref?.assetRef?.key || (ref?.guid && ref.guid.sessionID !== NULL_GUID ? gid(ref.guid) : null);
+const paintsKey = ps => JSON.stringify((ps || []).filter(p => p.visible !== false).map(p => [p.type, p.color && cssColor(p.color, p.opacity ?? 1), p.colorVar?.value?.alias ? gid(p.colorVar.value.alias.guid || p.colorVar.value.alias) : null, p.image?.hash ? hex(p.image.hash) : null, (p.stops || []).map(t => [cssColor(t.color), r2(t.position)])]));
+const fieldsKey = (n, ks) => JSON.stringify(ks.map(k => n[k] ?? null));
+
 /**
  * A cropped image fill (scale mode "Crop", stored as STRETCH + a transform from the layer's unit box
  * into the image's unit box) as CSS background size/position in px. null when not cropped or rotated.
@@ -51,7 +60,7 @@ function alignToFigma(parent, children) {
     // Figma "auto" spacing = CSS space-between, except: one item is centered by Figma (CSS: start), and
     // content wider than the frame overlaps in Figma (CSS: packed from the start). Correct those.
     const flow = children.filter(c => c.box?.position !== 'absolute' && c._fig);
-    const end = H ? fin(parent.stackPaddingRight ?? parent.stackHorizontalPadding) : fin(parent.stackPaddingBottom ?? parent.stackVerticalPadding);
+    const end = H ? fin(parent.stackPaddingRight) : fin(parent.stackPaddingBottom);
     const free = fin(H ? parent.size?.x : parent.size?.y) - start - end - flow.reduce((a, c) => a + c._fig[size], 0);
     if (flow.length > 1 && free >= 0) return; // browser distributes the space like Figma
     gap = 0; startAligned = true; overflow = flow.length > 1;
@@ -106,10 +115,38 @@ const apply = (i, x, y) => [i.a * x + i.b * y + i.tx, i.c * x + i.d * y + i.ty];
 
 function stopColor(s, p, reg) { return (reg && s.colorVar && reg.aliasVar(s.colorVar)) || cssColor(s.color, p.opacity ?? 1); }
 
+const BLEND_STEPS = 8;
+/**
+ * Gradient stops as { position, color } for CSS. Figma blends colour and alpha separately
+ * (unpremultiplied); CSS gradients blend premultiplied. Where both change between two stops
+ * (#333 into transparent black), CSS draws the middle too dark or too pale (measured against
+ * Figma's own export: up to 18 levels per channel), so that stretch gets extra stops sampled as
+ * Figma blends it. Stops bound to a variable stay as they are.
+ */
+function figmaStops(src, p, reg) {
+  const out = [];
+  src.forEach((s, i) => {
+    const prev = src[i - 1], css = stopColor(s, p, reg);
+    if (prev && !/^var\(/.test(out[out.length - 1].color) && !/^var\(/.test(css)) {
+      const a = prev.color || {}, b = s.color || {};
+      const da = Math.abs((a.a ?? 1) - (b.a ?? 1)) > 0.004;
+      const dc = ['r', 'g', 'b'].some(k => Math.abs((a[k] || 0) - (b[k] || 0)) > 0.004);
+      if (da && dc) {
+        for (let k = 1; k < BLEND_STEPS; k++) {
+          const t = k / BLEND_STEPS, mix = key => (a[key] ?? (key === 'a' ? 1 : 0)) + ((b[key] ?? (key === 'a' ? 1 : 0)) - (a[key] ?? (key === 'a' ? 1 : 0))) * t;
+          out.push({ position: prev.position + (s.position - prev.position) * t, color: cssColor({ r: mix('r'), g: mix('g'), b: mix('b'), a: mix('a') }, p.opacity ?? 1) });
+        }
+      }
+    }
+    out.push({ position: s.position, color: css });
+  });
+  return out;
+}
+
 function gradientCss(p, w, h, reg) {
   const t = p.transform || { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
   const inv = invert(t);
-  const stopsSrc = (p.stopsVar?.length ? p.stopsVar : p.stops) || [];
+  const src = (p.stopsVar?.length ? p.stopsVar : p.stops) || [], stopsSrc = figmaStops(src, p, reg);
   if (p.type === 'GRADIENT_LINEAR') {
     const [x0, y0] = apply(inv, 0, 0.5), [x1, y1] = apply(inv, 1, 0.5);
     const sx = x0 * w, sy = y0 * h, ex = x1 * w, ey = y1 * h;
@@ -119,19 +156,20 @@ function gradientCss(p, w, h, reg) {
     const dir = [Math.sin(angle), -Math.cos(angle)];
     const proj = (x, y) => ((x - w / 2) * dir[0] + (y - h / 2) * dir[1]) / L + 0.5;
     const t0 = proj(sx, sy), t1 = proj(ex, ey);
-    const stops = stopsSrc.map(s => `${stopColor(s, p, reg)} ${r2((t0 + s.position * (t1 - t0)) * 100)}%`).join(', ');
+    const stops = stopsSrc.map(s => `${s.color} ${r2((t0 + s.position * (t1 - t0)) * 100)}%`).join(', ');
     return `linear-gradient(${Math.round(deg)}deg, ${stops})`;
   }
   const [cx, cy] = apply(inv, 0.5, 0.5);
-  const stops = stopsSrc.map(s => `${stopColor(s, p, reg)} ${r2(s.position * 100)}%`).join(', ');
+  const stops = stopsSrc.map(s => `${s.color} ${r2(s.position * 100)}%`).join(', ');
   if (p.type === 'GRADIENT_RADIAL' || p.type === 'GRADIENT_DIAMOND') {
     const [rx1, ry1] = apply(inv, 1, 0.5), [rx2, ry2] = apply(inv, 0.5, 1);
     const RAD = 1; // Figma's handles sit on the ellipse's edge (measured against Figma exports)
     const rx = RAD * Math.hypot((rx1 - cx) * w, (ry1 - cy) * h), ry = RAD * Math.hypot((rx2 - cx) * w, (ry2 - cy) * h);
     // a rotated or skewed ellipse can't be a CSS radial-gradient: draw it exactly as an SVG background
+    // (SVG gradients blend unpremultiplied, as Figma does, so the stops need no extra samples)
     const ax = (rx1 - cx) * w, ay = (ry1 - cy) * h, bx = (rx2 - cx) * w, by = (ry2 - cy) * h;
     if ((Math.abs(ay) > 0.5 || Math.abs(bx) > 0.5) && w > 0 && h > 0) {
-      const svgStops = stopsSrc.map(s => `<stop offset='${r2(s.position)}' stop-color='${cssColor(s.color, 1).replace(/'/g, '')}' stop-opacity='${r2((s.color?.a ?? 1) * (p.opacity ?? 1))}'/>`).join('');
+      const svgStops = src.map(s => `<stop offset='${r2(s.position)}' stop-color='${cssColor(s.color, 1).replace(/'/g, '')}' stop-opacity='${r2((s.color?.a ?? 1) * (p.opacity ?? 1))}'/>`).join('');
       const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${r2(w)}' height='${r2(h)}' viewBox='0 0 ${r2(w)} ${r2(h)}' preserveAspectRatio='none'><defs><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='0' cy='0' r='1' gradientTransform='matrix(${[RAD * ax, RAD * ay, RAD * bx, RAD * by, cx * w, cy * h].map(v => r2(v)).join(' ')})'>${svgStops}</radialGradient></defs><rect width='100%' height='100%' fill='url(%23g)'/></svg>`;
       return `url("data:image/svg+xml,${svg.replace(/"/g, "'").replace(/</g, '%3C').replace(/>/g, '%3E')}") 0 0 / 100% 100% no-repeat`;
     }
@@ -218,6 +256,69 @@ export class Converter {
   }
 
   // ---- overrides & component properties
+  /**
+   * What an instance's own overrides change compared with its component, layer by layer:
+   * [{ layer, what: ['text "Sign in"', 'fill → #fff', 'hidden', 'swapped to Arrow', …] }].
+   * Figma also writes records that repeat the component's value: those aren't changes.
+   */
+  instanceChanges(inst, sym) {
+    const out = [];
+    const findByKeys = keys => {
+      let scope = sym, node = null;
+      for (let i = 0; i < keys.length; i++) {
+        if (i) { if (node?.type !== 'INSTANCE') return null; scope = this.doc.node(gid(node.symbolData?.symbolID)); if (!scope) return null; }
+        if (i === 0 && keys.length === 1 && (keyOf(scope) === keys[0] || idOf(scope) === keys[0])) return scope;
+        node = null;
+        const stack = [...this.doc.children(scope)];
+        while (stack.length) { const c = stack.shift(); if (keyOf(c) === keys[i] || idOf(c) === keys[i]) { node = c; break; } if (c.type !== 'INSTANCE') stack.push(...this.doc.children(c)); }
+        if (!node) return null;
+      }
+      return node;
+    };
+    const paintText = (st, ps) => {
+      if (st) return st.name;
+      const vis = (ps || []).filter(p => p.visible !== false);
+      if (!vis.length) return 'none';
+      return vis.length === 1 && vis[0].type === 'SOLID' ? cssColor(vis[0].color, vis[0].opacity ?? 1) : vis.map(p => p.type.toLowerCase().replace(/^gradient_/, '') + (p.type.startsWith('GRADIENT') ? ' gradient' : '')).join(' + ');
+    };
+    for (const o of inst.symbolData?.symbolOverrides || []) {
+      const keys = o.guidPath?.guids?.map(gid);
+      if (!keys?.length) continue;
+      const t = findByKeys(keys);
+      if (!t) continue;
+      const m = { ...t, ...o }, what = [];
+      const has = ks => ks.some(k => k in o);
+      if ('textData' in o && (m.textData?.characters ?? '') !== (t.textData?.characters ?? '')) {
+        const c = (m.textData?.characters ?? '').replace(/\s+/g, ' ');
+        what.push(`text "${c.length > 40 ? c.slice(0, 40) + '…' : c}"`);
+      }
+      if ('visible' in o && (m.visible !== false) !== (t.visible !== false)) what.push(m.visible === false ? 'hidden' : 'shown');
+      if ('overriddenSymbolID' in o && t.type === 'INSTANCE' && gid(o.overriddenSymbolID) !== gid(t.overriddenSymbolID || t.symbolData?.symbolID)) {
+        const to = this.doc.node(gid(o.overriddenSymbolID));
+        what.push(`swapped to ${to ? this.doc.componentName(to) : gid(o.overriddenSymbolID)}`);
+      }
+      for (const [label, paintK, styleK] of [['fill', 'fillPaints', 'styleIdForFill'], ['stroke', 'strokePaints', 'styleIdForStrokeFill']]) {
+        if (!has([paintK, styleK])) continue;
+        const eff = n => styleKey(n[styleK]) && this.doc.styleRef(n[styleK]) ? 'style:' + styleKey(n[styleK]) : paintsKey(n[paintK]);
+        if (eff(m) !== eff(t)) what.push(`${label} → ${paintText(this.doc.styleRef(m[styleK]), m[paintK])}`);
+      }
+      if (has(STROKE_FIELDS) && fieldsKey(m, STROKE_FIELDS) !== fieldsKey(t, STROKE_FIELDS)) what.push('stroke width/style');
+      if (has(['effects', 'styleIdForEffect'])) {
+        const eff = n => styleKey(n.styleIdForEffect) && this.doc.styleRef(n.styleIdForEffect) ? 'style:' + styleKey(n.styleIdForEffect) : JSON.stringify((n.effects || []).filter(e => e.visible !== false).map(e => [e.type, e.color && cssColor(e.color), r2(e.radius || 0), r2(e.offset?.x || 0), r2(e.offset?.y || 0), r2(e.spread || 0)]));
+        if (eff(m) !== eff(t)) { const st = this.doc.styleRef(m.styleIdForEffect); what.push(st ? `effect → ${st.name}` : (m.effects || []).some(e => e.visible !== false) ? 'effect' : 'effect removed'); }
+      }
+      if (has(['styleIdForText', ...TEXT_STYLE_FIELDS])) {
+        const eff = n => styleKey(n.styleIdForText) && this.doc.styleRef(n.styleIdForText) ? 'style:' + styleKey(n.styleIdForText) : fieldsKey(n, TEXT_STYLE_FIELDS);
+        if (eff(m) !== eff(t)) { const st = this.doc.styleRef(m.styleIdForText); what.push(st ? `text style → ${st.name}` : 'text style'); }
+      }
+      if (has(RADIUS_FIELDS) && fieldsKey(m, RADIUS_FIELDS) !== fieldsKey(t, RADIUS_FIELDS)) what.push('corner radius');
+      if (has(LAYOUT_FIELDS) && fieldsKey(m, LAYOUT_FIELDS) !== fieldsKey(t, LAYOUT_FIELDS)) what.push('layout (padding / gap / alignment / sizing)');
+      if ('opacity' in o && r2(m.opacity ?? 1) !== r2(t.opacity ?? 1)) what.push(`opacity ${r2(m.opacity ?? 1)}`);
+      if (what.length) out.push({ layer: t === sym ? '(root)' : t.name, what });
+    }
+    return out;
+  }
+
   overrideMap(inst) {
     const m = new Map();
     for (const o of inst.derivedSymbolData || []) {
@@ -392,7 +493,9 @@ export class Converter {
       const between = /^SPACE_/.test(n.stackPrimaryAlignItems || '');
       if (sp > 0 && !between) css.gap = cm.STACK_SPACING || `${r2(sp)}px`;
       if (n.stackWrap === 'WRAP') { css['flex-wrap'] = 'wrap'; if (n.stackCounterSpacing) css['row-gap'] = cm.STACK_COUNTER_SPACING || `${r2(n.stackCounterSpacing)}px`; }
-      let pl = n.stackHorizontalPadding ?? 0, pt = n.stackVerticalPadding ?? 0, pr = n.stackPaddingRight ?? pl, pb = n.stackPaddingBottom ?? pt;
+      // stackHorizontalPadding / stackVerticalPadding are the left and top padding; an unset right or bottom
+      // padding is 0 (Figma's own layout of such frames leaves nothing at the end)
+      let pl = n.stackHorizontalPadding ?? 0, pt = n.stackVerticalPadding ?? 0, pr = n.stackPaddingRight ?? 0, pb = n.stackPaddingBottom ?? 0;
       // Padding larger than the box (e.g. a desktop frame's padding kept on a narrow mobile copy): Figma keeps
       // the size and places the content as if the padding fitted; CSS would grow the box to the padding. Shrink
       // the padding to the box, keeping the content where Figma puts it (centered content: its center).
@@ -867,6 +970,7 @@ export class Converter {
           for (const k of INSTANCE_SELF) if (!(k in inst)) delete copy[k];
           Object.assign(copy, inst, { guid, visible: true, parentIndex: copy.parentIndex, _fid: copy._fid });
           copy.type = 'FRAME';
+          copy._instance = true; // drawn as a frame; still a component use (verification counts it as one)
           delete copy.symbolData; delete copy.derivedSymbolData;
         }
       }
@@ -939,6 +1043,22 @@ export class Converter {
         const key = idOf(sym);
         if (!this.components.has(key)) this.components.set(key, { name, setId: set ? idOf(set) : undefined, symbolId: key, variant: variant || undefined, uses: 0, description: (set || sym).symbolDescription || undefined });
         this.components.get(key).uses++;
+        // what this use changes compared with the component (a hint for props: a change many uses share)
+        if (!ctx.levels.length) {
+          const changes = this.instanceChanges(n, sym);
+          if (changes.length) {
+            const lines = new Map();
+            for (const c of changes) { const k = `${c.layer}\u0000${c.what.join(', ')}`; lines.set(k, (lines.get(k) || 0) + 1); }
+            spec.component.changes = [...lines].map(([k, count]) => { const [layer, what] = k.split('\u0000'); return `${layer}${count > 1 ? ` ×${count}` : ''}: ${what}`; });
+            const agg = (this.components.get(key).changes ||= {});
+            const kinds = new Set();
+            for (const c of changes) for (const w of c.what) kinds.add(`${c.layer}: ${w.replace(/^(text) ".*"$|^(fill|stroke|effect|text style) → .*$|^(swapped to) .*$|^(opacity) .*$/, (x, a, b, c2, d) => a || b || (c2 ? 'swapped' : d))}`);
+            for (const kind of kinds) {
+              const e = (agg[kind] ||= { count: 0, ids: [] });
+              e.count++; if (e.ids.length < 3) e.ids.push(spec.id);
+            }
+          }
+        }
         // the instances as used in this frame (variant states leave out layers hidden in all of them)
         ((this.instanceSpecs ||= new Map()).get(key) || this.instanceSpecs.set(key, []).get(key)).push(spec);
         kids = this.doc.children(sym);

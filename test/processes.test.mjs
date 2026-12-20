@@ -69,24 +69,19 @@ test('the MCP server exits when its parent dies even if stdin stays open (npx wr
   wrapper.stdin.destroy();
 });
 
-test('preview harness blueprint: React example filled in for the frame', async () => {
-  const { harnessBlueprint, HARNESS_DIR } = await import('../src/harness.mjs');
-  const dir = mkdtempSync(join(tmpdir(), 'ofharness-'));
-  try {
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { react: '18', 'react-dom': '18' }, devDependencies: { typescript: '5' } }));
-    mkdirSync(join(dir, 'src', 'pages'), { recursive: true });
-    writeFileSync(join(dir, 'src', 'pages', 'Dashboard.tsx'), 'export default () => null;\n');
-    const h = await harnessBlueprint(dir, { component: 'src/pages/Dashboard.tsx', frameId: '12:34', width: 1440.4, height: 900 });
-    assert.equal(h.engine, 'esbuild'); // no Vite installed
-    assert.deepEqual(Object.keys(h.files).sort(), ['index.html', 'main.tsx', 'mocks.ts', 'props.ts', 'providers.tsx']);
-    assert.match(h.files['main.tsx'], /import Screen from '\.\.\/\.\.\/src\/pages\/Dashboard';/);
-    assert.match(h.files['main.tsx'], /data-figma-id="12:34" style=\{\{ width: 1440, height: 900/);
-    assert.match(h.files['providers.tsx'], /COMPLETE/);
-    assert.match(h.command, /--serve=127\.0\.0\.1:\d+/);
-    assert.match(h.url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
-    assert.ok(h.dir.includes(HARNESS_DIR));
-    const v = await harnessBlueprint(dir, { component: 'src/pages/Dashboard.tsx', exportName: 'Dashboard', frameId: '1:2', width: 10, height: 10, engine: 'vite' });
-    assert.match(v.files['main.tsx'], /import \{ Dashboard as Screen \}/);
-    assert.match(v.files['vite.config.mjs'], /loadConfigFromFile/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+test('preview harness: general instructions to render the whole page the screen is on, for any stack', async () => {
+  const { harnessGuide, freePort, HARNESS_DIR } = await import('../src/harness.mjs');
+  const port = await freePort();
+  const g = harnessGuide({ root: '/work/app', frameId: '12:34', name: 'Dashboard', width: 1440.4, height: 900, port, route: 'dashboard' });
+  assert.match(g, /global styles[\s\S]*layout[\s\S]*providers/);
+  assert.match(g, /First choice: the app itself/);
+  assert.match(g, new RegExp(`It lives in [^\\n]*${HARNESS_DIR.replace('.', '\\.')}`));
+  assert.match(g, /renders the whole page the screen is on/);
+  assert.match(g, /data-figma-id="12:34"/);
+  assert.match(g, /sized 1440×900px/);
+  // a call to make, with the route
+  const call = JSON.parse(g.match(/```json\n([\s\S]*?)\n```/)[1]);
+  assert.deepEqual([call.frame, call.target], ['12:34', `http://127.0.0.1:${port}/dashboard`]);
+  // no framework's code: the agent builds it the project's way
+  assert.doesNotMatch(g, /import |createRoot|vite\.config|esbuild/);
 });

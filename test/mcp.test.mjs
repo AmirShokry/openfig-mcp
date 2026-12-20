@@ -44,6 +44,8 @@ test('exposes all tools and the implement_frame prompt', { skip }, async () => {
   assert.match(promptText, /FINAL CHECK/);
   for (const k of ['vertical and horizontal gap', 'computed styles', 'hover, pressed / active, focus', 'visited links', 'shadow', 'decoration', 'Strokes']) assert.ok(promptText.includes(k), k);
   assert.match(client.getInstructions() || '', /FINAL CHECK/);
+  // links are passed to the tools, never opened
+  assert.match(client.getInstructions() || '', /FIGMA LINKS: pass a figma\.com link[^\n]*Don't open or fetch the link yourself/);
 });
 
 test('finds the .fig file without being told', { skip }, async () => {

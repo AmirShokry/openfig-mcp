@@ -16,13 +16,21 @@ CLI:
   openfig-mcp components <file.fig> [query]
   openfig-mcp search  <file.fig> <query>
   openfig-mcp flows   <file.fig>
+  openfig-mcp install-skill [project dir] [--claude | --agents]
+                    Add the "implement-figma-design" agent skill to a project: .github/skills/ (GitHub
+                    Copilot in VS Code), .claude/skills/ (Claude Code, also read by VS Code) or
+                    .agents/skills/. The agent then loads it when asked to implement a Figma design.
 
 <frame> = node id ("1:234"), Figma URL with node-id, or frame name.
 Options:
   --max-chars <n>   Character budget for one MCP tool response (default 100000; e.g. 200000 or 200k
                     for large-context models). Tools also accept a per-call maxChars.
 
+  --max-files <n>   How many parsed .fig files stay in memory (default 4). A parsed file can take a few
+                    hundred MB; use 1 on a small machine with large files.
+
 Env: OPENFIG_MCP_MAX_CHARS=<n>       same as --max-chars
+     OPENFIG_MCP_MAX_FILES=<n>       same as --max-files
      OPENFIG_MCP_FONT_DIRS=dir1;dir2  extra local font folders used for preview renders`;
 
 const argv = process.argv.slice(2);
@@ -31,6 +39,13 @@ const flag = (name, def) => { const i = argv.indexOf(name); if (i < 0) return de
 const bool = name => { const i = argv.indexOf(name); if (i < 0) return false; argv.splice(i, 1); return true; };
 
 if (argv[0] === '-h' || argv[0] === '--help') { console.log(HELP); process.exit(0); }
+if (argv[0] === 'install-skill') {
+  const { installSkill } = await import('../src/skill.mjs');
+  const where = bool('--claude') ? 'claude' : bool('--agents') ? 'agents' : 'github';
+  try { const r = installSkill(argv[1] || '.', where); console.log(`${r.updated ? 'Updated' : 'Added'} ${r.file}`); }
+  catch (e) { console.error(e.message); process.exit(1); }
+  process.exit(0);
+}
 if (argv[0] === '-v' || argv[0] === '--version') { const { createRequire } = await import('module'); console.log(createRequire(import.meta.url)('../package.json').version); process.exit(0); }
 
 if (!CMDS.has(argv[0])) {
@@ -40,6 +55,13 @@ if (!CMDS.has(argv[0])) {
   const eq = argv.find(a => a.startsWith('--max-chars='));
   if (eq) argv.splice(argv.indexOf(eq), 1);
   const maxChars = eq ? eq.slice('--max-chars='.length) : flag('--max-chars');
+  const mfEq = argv.find(a => a.startsWith('--max-files='));
+  if (mfEq) argv.splice(argv.indexOf(mfEq), 1);
+  const maxFiles = mfEq ? mfEq.slice('--max-files='.length) : flag('--max-files');
+  if (maxFiles !== undefined) {
+    if (!(Math.floor(+maxFiles) >= 1)) { process.stderr.write(`[openfig-mcp] Invalid --max-files "${maxFiles}": use a whole number of at least 1\n`); process.exit(1); }
+    process.env.OPENFIG_MCP_MAX_FILES = String(Math.floor(+maxFiles));
+  }
   let server;
   try { server = createServer({ paths: argv.filter(a => !a.startsWith('-')), maxChars }); }
   catch (e) { process.stderr.write(`[openfig-mcp] ${e.message}\n`); process.exit(1); }

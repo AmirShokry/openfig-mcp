@@ -8,7 +8,7 @@ import { toHtml, countNodes } from './html.mjs';
 import { TokenRegistry } from './tokens.mjs';
 import { nodeToSvg, svgToPng } from './render.mjs';
 import { fontReport, previewFonts, fontWarning, locateFonts, fontFaceCss, fontDirs } from './fonts.mjs';
-import { gid, idOf, r2, slug, parseNodeRef, log } from './util.mjs';
+import { gid, idOf, r2, slug, parseNodeRef, normalizeRef, safePath, log } from './util.mjs';
 
 /** Root folder for exports when no outDir is given. */
 export const exportRoot = () => process.env.OPENFIG_MCP_EXPORT_DIR || join(tmpdir(), 'openfig-mcp');
@@ -83,18 +83,22 @@ export class FigFile {
     const q = query && query.toLowerCase();
     for (const pg of doc.pages()) {
       if (page && pg.name.toLowerCase() !== String(page).toLowerCase() && idOf(pg) !== page) continue;
-      const walk = (parent, depth, section) => {
+      const walk = (parent, depth, section, ox = 0, oy = 0) => {
         for (const c of doc.children(parent)) {
           if (c.visible === false) continue;
-          if (c.type === 'SECTION') { walk(c, depth + 1, c.name); continue; }
-          if (!['FRAME', 'SYMBOL', 'GROUP'].includes(c.type) || !c.size) continue;
+          // where it is on the canvas (sections and wrappers move what they hold)
+          const x = ox + (c.transform?.m02 || 0), y = oy + (c.transform?.m12 || 0);
+          if (c.type === 'SECTION') { walk(c, depth + 1, c.name, x, y); continue; }
+          if (!['FRAME', 'SYMBOL', 'GROUP', 'INSTANCE'].includes(c.type) || !c.size) continue;
           const kids = doc.children(c);
           // "presentation wrappers": frames that hold device/screen frames (boards, mockup slides)
-          const wrapper = c.type !== 'SYMBOL' && !c.isStateGroup && depth < 5 && !isScreenLike(c) && hasScreenInside(doc, c, 2);
-          if (wrapper) { walk(c, depth + 1, section || c.name); continue; }
-          const kind = c.isStateGroup ? 'component-set' : c.type === 'SYMBOL' ? 'component' : isScreenLike(c) || (c.size.x >= 320 && c.size.y >= 480) ? 'screen' : 'frame';
+          const wrapper = c.type !== 'SYMBOL' && c.type !== 'INSTANCE' && !c.isStateGroup && depth < 5 && !isScreenLike(c) && hasScreenInside(doc, c, 2);
+          if (wrapper) { walk(c, depth + 1, section || c.name, x, y); continue; }
+          const kind = c.isStateGroup ? 'component-set' : c.type === 'SYMBOL' ? 'component' : c.type === 'INSTANCE' ? 'instance' : isScreenLike(c) || (c.size.x >= 320 && c.size.y >= 480) ? 'screen' : 'frame';
           if (!includeComponents && kind.startsWith('component')) continue;
-          const item = { id: idOf(c), name: c.name, kind, page: pg.name, group: section || undefined, size: `${Math.round(c.size.x)}x${Math.round(c.size.y)}`, children: kids.length };
+          const item = { id: idOf(c), name: c.name, kind, page: pg.name, group: section || undefined, size: `${Math.round(c.size.x)}x${Math.round(c.size.y)}`, at: `${Math.round(x)},${Math.round(y)}`, children: kids.length };
+          const links = prototypeLinks(doc, c);
+          if (links) item.links = links;
           if (c.prototypeStartingPoint) item.flowStart = c.prototypeStartingPoint.name || true;
           if (q && !`${c.name} ${section || ''} ${pg.name}`.toLowerCase().includes(q)) continue;
           out.push(item);
@@ -113,12 +117,12 @@ export class FigFile {
    */
   locate(ref) {
     if (ref && typeof ref === 'object') return { node: ref.node || ref, ctx: ref.ctx };
-    const m = String(ref).trim().match(/^I(\d+:\d+(?:;\d+:\d+)+)$/);
+    const m = normalizeRef(ref).match(/^I(\d+:\d+(?:;\d+:\d+)+)$/);
     if (!m) return { node: this.findNode(ref), ctx: undefined };
     const [first, ...keys] = m[1].split(';');
     const doc = this.doc, conv = new Converter(doc);
     let raw = doc.node(first);
-    if (!raw) throw new Error(`No node with id ${first} in ${doc.name}`);
+    if (!raw) throw this.missingNode(first, ref);
     let ctx = { levels: [], props: new Map() };
     for (const key of keys) {
       const n = conv.applyContext(raw, ctx);
@@ -139,12 +143,26 @@ export class FigFile {
     return { node: raw, ctx };
   }
 
+  /** The error for an id the file doesn't have: most often a link to another file, or to a newer version than the saved copy. */
+  missingNode(id, ref) {
+    const slug = String(ref).match(/figma\.com\/(?:design|file|proto|board|make)\/[^/]+\/([^/?#]+)/i)?.[1];
+    let linked = null;
+    try { linked = slug && decodeURIComponent(slug).replace(/-/g, ' ').trim(); } catch { linked = slug; }
+    return new Error([
+      `No node with id ${id} in "${this.doc.name}" (${this.doc.path}).`,
+      linked && linked.toLowerCase() !== this.doc.name.toLowerCase() ? `The link is to the Figma file "${linked}".` : '',
+      'The link may be to another Figma file, or to a newer version of this one than the saved .fig.',
+      'If the user named the frame or layer, pass that name instead (search_nodes finds layers by name or text).',
+      'Otherwise ask the user which .fig to use, or to save a fresh copy (File > Save local copy). Don\'t open the link itself.',
+    ].filter(Boolean).join(' '));
+  }
+
   findNode(ref) {
     const doc = this.doc;
-    const inst = String(ref).trim().match(/^I[\d:;]+;(\d+:\d+)$/); // instance path: resolved with overrides by locate()
+    const inst = normalizeRef(ref).match(/^I[\d:;]+;(\d+:\d+)$/); // instance path: resolved with overrides by locate()
     if (inst) { try { return this.locate(ref).node; } catch { const n = doc.node(inst[1]); if (n) return n; } }
     const id = parseNodeRef(ref);
-    if (id) { const n = doc.node(id); if (n) return n; throw new Error(`No node with id ${id} in ${doc.name}`); }
+    if (id) { const n = doc.node(id); if (n) return n; throw this.missingNode(id, ref); }
     const s = String(ref).trim().toLowerCase();
     const pool = doc.nodes.filter(n => ['FRAME', 'SYMBOL', 'SECTION', 'INSTANCE', 'GROUP', 'CANVAS'].includes(n.type) && !doc.isInternal(n));
     const exact = pool.filter(n => n.name.toLowerCase() === s);
@@ -272,7 +290,7 @@ export class FigFile {
     const requiredFonts = fontReport(fonts, fontOpts);
     const locatedFonts = locateFonts(fonts, fontOpts);
     // default: a per-file folder in the OS temp dir, never inside the user's workspace
-    const dir = write ? resolve(outDir || join(exportRoot(), slug(basename(doc.path, '.fig')).slice(0, 40) || 'design', `${slug(node.name).slice(0, 40) || 'frame'}-${idOf(node).replace(':', '-')}`)) : null;
+    const dir = write ? resolve(outDir ? safePath(outDir) : join(exportRoot(), slug(basename(doc.path, '.fig')).slice(0, 40) || 'design', `${slug(node.name).slice(0, 40) || 'frame'}-${idOf(node).replace(':', '-')}`)) : null;
     // Render SVG assets up front so identical ones (the same icon used many times) share one file.
     const svgOut = new Map(); let svgFail = 0;
     if (dir) {
@@ -343,6 +361,8 @@ export class FigFile {
       interactions: conv.interactions.filter(i => !i.list.every(x => x.action === 'SWAP_STATE')).map(i => ({ node: i.node.name, id: i.node.id, interactions: i.list })),
       scrolling: scrollInfo(spec),
     };
+    // a large frame is built and verified section by section
+    meta.layout = { sections: buildSections(spec).length, large: full.html.length > 60000 || conv.stats.nodes > 800 };
     const summary = summarize(meta, files, dir);
     if (dir) { writeFileSync(join(dir, 'spec.json'), JSON.stringify({ ...meta, tree: spec }, null, 1)); writeFileSync(join(dir, 'DESIGN.md'), summary.split(dir).join('.')); files.spec = join(dir, 'spec.json'); files.design = join(dir, 'DESIGN.md'); }
 
@@ -354,7 +374,7 @@ export class FigFile {
     }
     let css = full.css;
     if (css.length > maxChars / 3) css = css.slice(0, maxChars / 3) + `\n/* … truncated; full stylesheet in ${files.css || 'styles.css'} */`;
-    return { meta, spec, summary, html, css, tokensCss, fullHtml: full.html, fullCss: full.css, files, dir, truncatedDepth: depthUsed === Infinity ? null : depthUsed, sections: (spec.children || []).map(c => ({ id: c.id, name: c.name, type: c.type, nodes: countNodes(c), outside: clippedAway(spec, c), box: `${c.box.left ?? ''} ${c.box.top ?? ''} ${c.box.width ?? 'auto'}×${c.box.height ?? 'auto'}`.trim() })) };
+    return { meta, spec, summary, html, css, tokensCss, fullHtml: full.html, fullCss: full.css, files, dir, truncatedDepth: depthUsed === Infinity ? null : depthUsed, sections: buildSections(spec).map(({ s: c, depth, parent }) => ({ id: c.id, name: c.name, type: c.type, depth, parent, nodes: countNodes(c), outside: clippedAway(spec, c), box: `${c.box.left ?? ''} ${c.box.top ?? ''} ${c.box.width ?? 'auto'}×${c.box.height ?? 'auto'}`.trim() })) };
   }
 
   /**
@@ -363,9 +383,11 @@ export class FigFile {
    */
   async outline(ref, { depth = Infinity } = {}) {
     const { node, ctx } = this.locate(ref);
-    const spec = new Converter(this.doc).build(node, null, ctx);
+    const oconv = new Converter(this.doc);
+    const spec = oconv.build(node, null, ctx);
     if (!spec) throw new Error(`Node ${idOf(node)} is hidden`);
     nameIcons(spec);
+    const links = new Map(oconv.interactions.map(i => [i.node.id, i.list]));
     const lines = [];
     let hidden = 0;
     const T = { FRAME: 'frame', GROUP: 'group', INSTANCE: 'instance', SYMBOL: 'component', TEXT: 'text', RECTANGLE: 'rect', ROUNDED_RECTANGLE: 'rect', ELLIPSE: 'ellipse', VECTOR: 'vector', LINE: 'line', BOOLEAN_OPERATION: 'boolean', SECTION: 'section', STAR: 'star', REGULAR_POLYGON: 'polygon' };
@@ -386,6 +408,8 @@ export class FigFile {
       if (s.asset) parts.push(s.assetKind === 'svg' ? 'icon/vector (svg)' : 'image (png)');
       if (s.image) parts.push('image');
       if (s.type === 'TEXT') parts.push(JSON.stringify(s.text.length > 60 ? s.text.slice(0, 57) + '…' : s.text) + (s.textInk ? ` (text ${s.textInk.width}px wide)` : ''));
+      const ln = links.get(s.id);
+      if (ln?.length) parts.push(ln.slice(0, 3).map(x => `→ ${x.text.length > 90 ? x.text.slice(0, 88) + '…' : x.text}`).join('; ') + (ln.length > 3 ? ` …+${ln.length - 3}` : ''));
       lines.push(`${'  '.repeat(d)}${parts.join('  ')}`);
       if (!s.asset) for (const c of s.children || []) walk(c, d + 1, b?.x ?? ox, b?.y ?? oy);
     };
@@ -434,6 +458,24 @@ export class FigFile {
   async svg(ref) { const { node, ctx } = this.locate(ref); return nodeToSvg(this.doc, node, { ctx }); }
 }
 
+/**
+ * The parts to build one by one: the frame's children, where a wrapper that holds most of the frame
+ * (a "Content" frame around every section) is replaced by its own children.
+ */
+function buildSections(spec) {
+  const area = (spec._fig?.w || 0) * (spec._fig?.h || 0);
+  const out = [];
+  const add = (list, depth, parent) => {
+    for (const s of list) {
+      const a = (s._fig?.w || 0) * (s._fig?.h || 0);
+      if (depth < 3 && area && a >= area * 0.5 && (s.children || []).length >= 2 && !s.component) add(s.children, depth + 1, s.name);
+      else out.push({ s, depth, parent });
+    }
+  };
+  add(spec.children || [], 0, null);
+  return out;
+}
+
 function scrollInfo(spec) {
   const out = [];
   const walk = s => {
@@ -447,6 +489,18 @@ function scrollInfo(spec) {
 }
 
 function fmtVariant(v) { return v ? Object.entries(v).map(([k, x]) => `${k}=${x}`).join(', ') : ''; }
+
+/** How many prototype links (navigation, overlays, back, scroll) a node and its layers have; component state changes not counted. */
+function prototypeLinks(doc, node) {
+  let n = 0;
+  const st = [node];
+  while (st.length) {
+    const x = st.pop();
+    for (const it of x.prototypeInteractions || []) if (!it.isDeleted) for (const a of it.actions || []) if (a.navigationType !== 'SWAP_STATE') n++;
+    st.push(...doc.children(x));
+  }
+  return n;
+}
 
 export function summarize(meta, files, dir) {
   const L = [];
@@ -470,8 +524,13 @@ export function summarize(meta, files, dir) {
   if (meta.components.length) {
     L.push(`\n## Components used`);
     const byName = new Map();
-    for (const c of meta.components) { if (!byName.has(c.name)) byName.set(c.name, { uses: 0, variants: new Set(), icons: new Set(), ids: new Set() }); const e = byName.get(c.name); e.uses += c.uses; e.ids.add(c.setId || c.symbolId); if (c.variant) e.variants.add(fmtVariant(c.variant)); (c.icons || []).forEach(i => e.icons.add(i)); }
-    for (const [name, e] of [...byName].sort((a, b) => b[1].uses - a[1].uses)) L.push(`- ${name} ×${e.uses} (${[...e.ids].join(', ')})${e.variants.size ? ` — ${[...e.variants].slice(0, 4).join(' | ')}${e.variants.size > 4 ? ` | …+${e.variants.size - 4}` : ''}` : ''}${e.icons.size ? ` — icons: ${[...e.icons].slice(0, 8).join(', ')}${e.icons.size > 8 ? ` …+${e.icons.size - 8}` : ''}` : ''}`);
+    for (const c of meta.components) { if (!byName.has(c.name)) byName.set(c.name, { uses: 0, variants: new Set(), icons: new Set(), ids: new Set(), changes: new Map() }); const e = byName.get(c.name); e.uses += c.uses; for (const [k, v] of Object.entries(c.changes || {})) { const x = e.changes.get(k) || { count: 0, ids: [] }; x.count += v.count; x.ids.push(...v.ids); e.changes.set(k, x); } e.ids.add(c.setId || c.symbolId); if (c.variant) e.variants.add(fmtVariant(c.variant)); (c.icons || []).forEach(i => e.icons.add(i)); }
+    const changed = [...byName.values()].some(e => e.changes.size);
+    if (changed) L.push('"changed per use": what instances change compared with their component (text, fills, swaps, hidden layers …), and in how many of its uses. A change most uses make is a prop of the component; a one-off belongs to that use. Each instance\'s changes, with values, are in spec.json (component.changes).');
+    for (const [name, e] of [...byName].sort((a, b) => b[1].uses - a[1].uses)) {
+      L.push(`- ${name} ×${e.uses} (${[...e.ids].join(', ')})${e.variants.size ? ` — ${[...e.variants].slice(0, 4).join(' | ')}${e.variants.size > 4 ? ` | …+${e.variants.size - 4}` : ''}` : ''}${e.icons.size ? ` — icons: ${[...e.icons].slice(0, 8).join(', ')}${e.icons.size > 8 ? ` …+${e.icons.size - 8}` : ''}` : ''}`);
+      if (e.changes.size) { const list = [...e.changes].sort((a, b) => b[1].count - a[1].count); L[L.length - 1] += `\n  changed per use: ${list.slice(0, 10).map(([k, v]) => `${k} ${v.count}/${e.uses}${v.count <= 3 ? ` (${v.ids.slice(0, 3).join(', ')})` : ''}`).join(' · ')}${list.length > 10 ? ` · …+${list.length - 10}` : ''}`; }
+    }
   }
   const changeText = s => {
     const ch = Object.entries(s.changes).map(([p, c]) => `${p}: ${Object.entries(c).filter(([k]) => !k.startsWith('/*')).map(([k, v]) => `${k} → ${v}`).join('; ')}`).filter(x => !x.endsWith(': ')).join(' | ');
@@ -482,12 +541,13 @@ export function summarize(meta, files, dir) {
   if (css.length) {
     L.push(`\n## Interactive states → CSS (rules are in styles.css)`);
     L.push(`Pseudo-classes come from prototype interactions ("while hovering/pressing") and from variant naming (State=Hover/Focused/Disabled, Selected=True …).`);
-    for (const s of css) L.push(`- ${s.component} [${fmtVariant(s.from)}] \`${s.pseudo.join('`, `')}\` → [${fmtVariant(s.to)}]${s.source === 'variant-naming' ? ' (variant naming)' : ` (${timing(s)})`}: ${changeText(s)}`);
+    for (const s of css) L.push(`- ${s.component} [${fmtVariant(s.from)}] \`${s.pseudo.join('`, `')}\` → [${fmtVariant(s.to)}]${s.toId ? ` (${s.toId})` : ''}${s.source === 'variant-naming' ? ' (variant naming)' : ` (${timing(s)})`}: ${changeText(s)}`);
   }
   const jsStates = meta.states.filter(s => !s.pseudo && s.trigger !== 'AFTER_TIMEOUT');
   if (jsStates.length) {
     L.push(`\n## State changes that need JavaScript (click / toggle / key / drag)`);
-    for (const s of jsStates) L.push(`- ${s.component} [${fmtVariant(s.via || s.from)}] on ${s.triggerText || s.trigger} → [${fmtVariant(s.to)}] (${timing(s)}): ${changeText(s)}`);
+    L.push('Each target state is a variant of the component (its id in parentheses): get_frame that id for the state\'s whole layout and content (a menu, a search field, an expanded panel), build it, and verify it with steps that reach it.');
+    for (const s of jsStates) L.push(`- ${s.component} [${fmtVariant(s.via || s.from)}] on ${s.triggerText || s.trigger} → [${fmtVariant(s.to)}]${s.toId ? ` (${s.toId})` : ''} (${timing(s)}): ${changeText(s)}`);
   }
   if (meta.animations.length) {
     L.push(`\n## Auto-playing animations (timed variant loops — carousels, marquees, loaders)`);

@@ -4,18 +4,24 @@ import { statSync, readFileSync } from 'fs';
 import { resolve } from 'path';
 import { gid, idOf, NULL_GUID } from './util.mjs';
 
-const cache = new Map(); // abs path -> { mtimeMs, doc }
+// abs path -> { mtimeMs, doc }, least recently used first. A parsed file takes a lot of memory (100-400 MB
+// measured on community files), so only the last few stay parsed; OPENFIG_MCP_MAX_FILES (or --max-files) changes it.
+const cache = new Map();
+const maxFiles = () => Math.max(1, Math.floor(+process.env.OPENFIG_MCP_MAX_FILES) || 4);
+const trim = () => { while (cache.size > maxFiles()) cache.delete(cache.keys().next().value); };
 
 /** Load (cached by path + mtime) and index a .fig file. */
 export async function loadFig(path) {
   const abs = resolve(path);
   const st = statSync(abs);
   const hit = cache.get(abs);
-  if (hit && hit.mtimeMs === st.mtimeMs) return hit.doc;
+  if (hit && hit.mtimeMs === st.mtimeMs) { cache.delete(abs); cache.set(abs, hit); trim(); return hit.doc; }
   const buf = readFileSync(abs);
   const deck = Deck.fromBytes(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
   const doc = new FigDoc(deck, abs);
+  cache.delete(abs);
   cache.set(abs, { mtimeMs: st.mtimeMs, doc });
+  trim();
   return doc;
 }
 

@@ -3,13 +3,16 @@
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { pathToFileURL } from 'url';
-import { Converter } from './convert.mjs';
-import { gid } from './util.mjs';
+import { Converter, keyOf } from './convert.mjs';
+import { relayout } from './layout.mjs';
+import { gid, idOf } from './util.mjs';
 import { nodeToSvg, svgToPng } from './render.mjs';
 import { radii } from './svg.mjs';
 import { weightOf } from './fonts.mjs';
 
 export const UI_LIBRARY_NOTE = 'If an element comes from a UI library (MUI, Ant Design, Chakra, Mantine, Bootstrap, Vuetify, shadcn/ui…), a difference here usually means the library\'s default (radius, padding, shadow, border, color, typography) is winning over the design. The Figma value is the target: override it in the project\'s own code (theme overrides, the component\'s style props/classes, or a local wrapper component), never by editing node_modules or the library\'s files. Keep a list of every library default you overrode (component, property, library default → Figma value, file changed) and give it to the user when you finish.';
+
+export const GLOBAL_STYLES_NOTE = 'The "set by" column is the rule the browser applied to the element. A rule from outside the code you wrote there (a global element rule for body, a, button, h1, :root or *, a reset, a new project\'s starter CSS, a UI library\'s class, a parent component\'s style, an inherited value) is overriding yours: fix it in the project\'s own code without changing other pages (give your rule what it needs to win, or set the value on your element). Remove a template\'s starter CSS only when nothing else uses it.';
 
 const BROWSERS = [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
@@ -84,8 +87,155 @@ function byInstanceIds(variant, instance) {
   return out;
 }
 
-function figmaBoxes(doc, node, ctx) {
+/**
+ * A converter that draws one instance as if its variant were `variant`: what Figma shows when a prototype
+ * changes the instance's variant. The instance keeps its own overrides (texts, images, swapped icons, a
+ * resized axis); an axis it didn't resize takes the variant's size (a header that grows when its menu opens).
+ */
+// a component's layers by name path ("Content#1/Label#1"; #n tells same-named siblings apart), not entering instances
+function layerPaths(doc, sym) {
+  const byKey = new Map(), byPath = new Map();
+  const walk = (n, p) => {
+    const seen = {};
+    for (const c of doc.children(n)) {
+      seen[c.name] = (seen[c.name] || 0) + 1;
+      const cp = `${p}/${c.name}#${seen[c.name]}`;
+      byKey.set(keyOf(c), { c, p: cp }); byKey.set(idOf(c), { c, p: cp });
+      byPath.set(cp, c);
+      if (c.type !== 'INSTANCE') walk(c, cp);
+    }
+  };
+  walk(sym, '');
+  return { byKey, byPath };
+}
+const ONE = { m00: 1, m11: 1 };
+const moved = (a, b) => { const p = a.transform || {}, q = b.transform || {}; return ['m00', 'm01', 'm10', 'm11'].some(k => Math.abs((p[k] ?? ONE[k] ?? 0) - (q[k] ?? ONE[k] ?? 0)) > 1e-3) || Math.abs((p.m02 || 0) - (q.m02 || 0)) > 0.5 || Math.abs((p.m12 || 0) - (q.m12 || 0)) > 0.5; };
+const resized = (a, b) => Math.abs((a.size?.x || 0) - (b.size?.x || 0)) > 0.5 || Math.abs((a.size?.y || 0) - (b.size?.y || 0)) > 0.5;
+const toGuid = k => { const [s, l] = k.split(':').map(Number); return { sessionID: s, localID: l }; };
+
+/**
+ * An instance's override records (its overrides, or the layout Figma computed for it) moved from the layers of
+ * the variant it uses to the same layers (by name path) of another variant, as Figma carries overrides when the
+ * variant changes. With layout: a layer the variant change itself moves or resizes takes the new variant's.
+ */
+// a field's value with Figma's defaults filled in (a field left out of the file has its default value), and a
+// text by its characters, so the two variants' values compare as Figma sees them
+const DEFAULTS = { visible: true, opacity: 1, stackMode: 'NONE', stackPrimarySizing: 'FIXED', stackCounterSizing: 'FIXED', stackPrimaryAlignItems: 'MIN', stackCounterAlignItems: 'MIN', textAutoResize: 'NONE', stackSpacing: 0, stackHorizontalPadding: 0, stackVerticalPadding: 0, stackPaddingRight: 0, stackPaddingBottom: 0, cornerRadius: 0, strokeWeight: 0 };
+const norm = (k, x) => JSON.stringify(k === 'textData' ? x?.characters : x === undefined ? DEFAULTS[k] : x);
+const same = (k, x, y) => norm(k, x) === norm(k, y);
+
+// what of a record on layer a (old variant) still applies to its twin b (new variant). Overrides: Figma keeps
+// one only where both variants have the same value (a hover colour replaces the instance's colour), and a
+// value that only repeats a's isn't an override. Layout: a position or size the variant change alters is b's.
+function keep(e, a, b, layout) {
+  if (layout) {
+    if (moved(a, b)) delete e.transform;
+    if (resized(a, b)) {
+      // a text the new variant draws at another size (a smaller font on hover): the instance's text, scaled alike
+      if (b.type === 'TEXT' && e.size && a.size?.x > 0 && a.size?.y > 0) e.size = { x: e.size.x * b.size.x / a.size.x, y: e.size.y * b.size.y / a.size.y };
+      else delete e.size;
+    }
+    return true;
+  }
+  for (const k of Object.keys(e)) if (k !== 'guidPath' && ((a[k] !== undefined && same(k, e[k], a[k])) || !same(k, a[k], b[k]))) delete e[k];
+  return Object.keys(e).some(k => k !== 'guidPath');
+}
+
+export function remapOverrides(doc, from, to, records, layout = false) {
+  if (!records?.length || !from || !to || from === to) return records;
+  const A = layerPaths(doc, from), B = layerPaths(doc, to);
+  const out = [];
+  for (const o of records) {
+    const g = o.guidPath?.guids;
+    if (!g?.length) { out.push(o); continue; }
+    if (gid(g[0]) === idOf(from)) {
+      // the instance's own overrides: kept where both variants agree (sizing, a resize)
+      const e = { ...o, guidPath: { ...o.guidPath, guids: [toGuid(idOf(to)), ...g.slice(1)] } };
+      if (g.length > 1 || layout || keep(e, from, to, false)) out.push(e);
+      continue;
+    }
+    const a = A.byKey.get(gid(g[0]));
+    if (!a) { out.push(o); continue; }
+    const b = B.byPath.get(a.p);
+    if (!b) continue; // not in the other variant
+    const e = { ...o, guidPath: { ...o.guidPath, guids: [toGuid(keyOf(b)), ...g.slice(1)] } };
+    if (g.length > 1 || keep(e, a.c, b, layout)) out.push(e);
+  }
+  return out;
+}
+
+export function swappedConverter(doc, raw, variant) {
   const conv = new Converter(doc);
+  const apply = conv.applyContext.bind(conv), enter = conv.enterInstance.bind(conv);
+  let from = null, swapped = null, laid = null; // the instance with the new variant; the layout Figma gives it
+  // the overrides outer instances make on this instance's layers, moved to the new variant's layers
+  conv.enterInstance = (r, n, sym, c) => {
+    if (r !== raw || !from || from === variant) return enter(r, n, sym, c);
+    const A = layerPaths(doc, from), B = layerPaths(doc, variant);
+    const levels = c.levels.map(l => {
+      const base = [...l.prefix, keyOf(raw)].join('/') + '/';
+      const map = new Map();
+      for (const [k, o] of l.map) {
+        if (!k.startsWith(base)) { map.set(k, o); continue; }
+        const rest = k.slice(base.length).split('/');
+        const a = A.byKey.get(rest[0]), b = a && B.byPath.get(a.p);
+        if (!b) continue;
+        const e = { ...o };
+        if (rest.length > 1 || (keep(e, a.c, b, true) && keep(e, a.c, b, false))) map.set(base + [keyOf(b), ...rest.slice(1)].join('/'), e);
+      }
+      return { ...l, map };
+    });
+    // the new layout is the outermost level: it wins over every layout stored for the old variant
+    if (laid) levels.unshift({ map: laid, prefix: [] });
+    return enter(r, n, sym, { ...c, levels });
+  };
+  conv.applyContext = (r, c) => {
+    if (r !== raw) return apply(r, c);
+    if (swapped) return swapped;
+    const n = apply(r, c);
+    const cur = doc.node(gid(n.overriddenSymbolID || n.symbolData?.symbolID));
+    from = cur;
+    const size = { ...n.size };
+    for (const k of ['x', 'y']) if (cur?.size && variant.size && Math.abs((n.size?.[k] ?? 0) - cur.size[k]) < 0.5) size[k] = variant.size[k];
+    // component property values belong to the set: an assignment made by the old variant's own property id
+    // is made again by the set's id, which every variant maps to its own
+    const setId = new Map((cur?.componentPropDefs || []).filter(d => d.parentPropDefId).map(d => [gid(d.id), d.parentPropDefId]));
+    const assignments = (n.componentPropAssignments || []).map(a => (setId.has(gid(a.defID)) ? { ...a, defID: setId.get(gid(a.defID)) } : a));
+    swapped = {
+      ...n, overriddenSymbolID: variant.guid, size, componentPropAssignments: assignments,
+      symbolData: { ...n.symbolData, symbolOverrides: remapOverrides(doc, cur, variant, n.symbolData?.symbolOverrides) },
+      derivedSymbolData: remapOverrides(doc, cur, variant, n.derivedSymbolData, true),
+    };
+    // the instance's own fields that stay: those an override set (on the instance, or by an outer instance) where
+    // both variants have the same value; the rest come from the new variant
+    if (cur && cur !== variant) {
+      // the instance's own overrides live in a record keyed by its variant (the instance node may not carry them)
+      const rootRecs = (n.symbolData?.symbolOverrides || []).filter(o => o.guidPath?.guids?.length === 1 && gid(o.guidPath.guids[0]) === idOf(cur));
+      const own = new Set([...(n._overridden || []), ...rootRecs.flatMap(o => Object.keys(o))]);
+      const kept = new Set([...own].filter(k => k !== 'guidPath' && same(k, cur[k], variant[k])));
+      for (const o of rootRecs) for (const k of Object.keys(o)) if (kept.has(k) && k !== 'size') swapped[k] = o[k];
+      Object.defineProperty(swapped, '_overridden', { value: kept, enumerable: false });
+    }
+    if (cur && cur !== variant) {
+      // Figma lays the instance out again with the new variant (its gap, padding, a label at another size):
+      // the instance's layers, laid out by the variant's auto layout, kept by path under the instance
+      const { root, cleanup } = conv.materialize(raw, c);
+      try {
+        const kidsOf = k => doc.deck.childrenMap.get(gid(k.guid)) || [];
+        relayout(root, kidsOf);
+        const pre = (c.idPrefix ? `${c.idPrefix};${keyOf(raw)}` : `I${idOf(raw)}`) + ';';
+        laid = new Map();
+        const walk = k => { for (const x of kidsOf(k)) { if (x._fid?.startsWith(pre)) laid.set([keyOf(raw), ...x._fid.slice(pre.length).split(';')].join('/'), { size: x.size, transform: x.transform }); walk(x); } };
+        walk(root);
+        swapped.size = { ...root.size };
+      } finally { cleanup(); }
+    }
+    return swapped;
+  };
+  return conv;
+}
+
+function figmaBoxes(doc, node, ctx, conv = new Converter(doc)) {
   const { root, cleanup } = conv.materialize(node, ctx);
   const boxes = new Map();
   try {
@@ -95,7 +245,7 @@ function figmaBoxes(doc, node, ctx) {
       const isRoot = n === root;
       const x = isRoot ? 0 : ox + (t.m02 || 0), y = isRoot ? 0 : oy + (t.m12 || 0);
       const rot = rotated || (!isRoot && (Math.abs(t.m01 || 0) > 1e-3 || Math.abs(t.m10 || 0) > 1e-3 || (t.m00 ?? 1) < 0 || (t.m11 ?? 1) < 0));
-      boxes.set(n._fid, { x, y, w: n.size?.x || 0, h: n.size?.y || 0, type: n.type, name: n.name, rotated: rot, parent, hug: n.type === 'TEXT' && n.textAutoResize === 'WIDTH_AND_HEIGHT', text: n.type === 'TEXT' ? n.textData?.characters : undefined, style: figmaStyle(doc, n.type === 'TEXT' ? conv.wholeTextStyle(n) : n, modes, conv) });
+      boxes.set(n._fid, { x, y, w: n.size?.x || 0, h: n.size?.y || 0, type: n.type, name: n.name, rotated: rot, parent, instance: !!n._instance, hug: n.type === 'TEXT' && n.textAutoResize === 'WIDTH_AND_HEIGHT', text: n.type === 'TEXT' ? n.textData?.characters : undefined, font: n.type === 'TEXT' ? n.fontName?.family : undefined, style: figmaStyle(doc, n.type === 'TEXT' ? conv.wholeTextStyle(n) : n, modes, conv) });
       for (const c of doc.deck.getChildren(gid(n.guid))) walk(c, x, y, rot, modes, n._fid);
     };
     walk(root, 0, 0, false, ctx?.modes || new Map());
@@ -110,10 +260,11 @@ function figmaBoxes(doc, node, ctx) {
  * @param opts.selector   CSS selector of the element that represents the frame (default: [data-figma-id=<frame id>], else body's first element)
  * @param opts.tolerance  px (default 0.5)
  * @param opts.outDir     where to write screenshots and the diff image
+ * @param opts.base       project folder: the CSS files named in the report are given relative to it
  * @param opts.steps      actions run after load, before comparing, to reach the state the frame shows
  *                        (see runSteps): [{ action: 'click', selector: '#star' }, { action: 'hover', text: 'Save' }]
  */
-export async function verifyImplementation(fig, ref, target, { selector, tolerance = 0.5, outDir, waitMs = 0, steps = [] } = {}) {
+export async function verifyImplementation(fig, ref, target, { selector, tolerance = 0.5, outDir, waitMs = 0, steps = [], base = process.cwd() } = {}) {
   const { chromium } = await import('playwright-core');
   const { PNG } = await import('pngjs');
   const ssimMod = await import('ssim.js');
@@ -124,9 +275,18 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
   if (!exe) throw new Error('No Edge/Chrome found for verification. Install one or set CHROME_PATH to its executable.');
   const url = /^[a-z]+:\/\//i.test(target) ? target : pathToFileURL(resolve(target)).href;
   const W = Math.ceil(node.size.x), H = Math.ceil(node.size.y);
+  // the page is opened at the size of the screen the frame is shown on (a section's or an overlay's screen);
+  // the elements the call names (selector, steps) say which one when a part is used on several screens
+  const named = [...(steps || []).map(s => s?.selector), selector].flatMap(s => [...String(s || '').matchAll(/data-figma-id=\\?["']?([^"'\\\]]+)/g)].map(m => m[1]));
+  const screen = screenOf(fig.doc, named, node) || screenFor(fig.doc, node, ref);
   const browser = await chromium.launch({ executablePath: exe, headless: true });
   try {
-    const page = await browser.newPage({ viewport: { width: Math.max(W, 320), height: Math.max(H, 240) }, deviceScaleFactor: 1 });
+    let vh = Math.max(H, 240);
+    if (screen) {
+      vh = Math.max(H, Math.min(Math.ceil(screen.size.y), 800), 240);
+      if (W >= screen.size.x - 1 && H >= 480 && H < vh) vh = H; // a full-width, screen-tall state (a menu, a modal)
+    }
+    const page = await browser.newPage({ viewport: { width: Math.max(W, Math.ceil(screen?.size.x || 0), 320), height: vh }, deviceScaleFactor: 1 });
     // what the page itself reports: errors in the console, requests that fail (fonts, images, styles)
     const errors = new Set(), failed = new Set();
     const firstLine = s => String(s).split(/\r?\n/)[0];
@@ -159,8 +319,21 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       // outer (non-inset, visible) shadows in a box-shadow list
       const outerShadow = v => v !== 'none' && v.split(/,(?![^(]*\))/).some(p => !/\binset\b/.test(p) && !/rgba\([^)]*,\s*0\)|transparent/.test(p));
       const tagged = [root, ...root.querySelectorAll('[data-figma-id], [data-id]')].filter(e => e.hasAttribute('data-figma-id') || e.hasAttribute('data-id'));
-      const els = tagged.map(e => {
+      const els = tagged.map((e, k) => {
         const b = e.getBoundingClientRect(), cs = getComputedStyle(e), m = Math.min(b.width, b.height);
+        // the elements that draw this element's own text (not a tagged child's): a text looks the way they are
+        // styled, whatever rule styles them (a global a / span / button rule, a library's class, inheritance)
+        const own = new Map(), tw = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+        while (tw.nextNode()) {
+          const t = tw.currentNode, n = t.textContent.replace(/\s+/g, '').length, p = t.parentElement;
+          if (!n || !p || p.closest('[data-figma-id], [data-id]') !== e || !p.getClientRects().length || getComputedStyle(p).visibility === 'hidden') continue;
+          own.set(p, (own.get(p) || 0) + n);
+        }
+        const paint = [...own].filter(([p]) => p !== e).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([p, chars], j) => {
+          const c = getComputedStyle(p), mark = `${k}.${j}`;
+          p.setAttribute('data-openfig-text', mark);
+          return { mark, tag: p.tagName.toLowerCase(), chars, color: c.color, fontSize: parseFloat(c.fontSize), fontWeight: +c.fontWeight, lineHeight: c.lineHeight === 'normal' ? null : parseFloat(c.lineHeight), letterSpacing: c.letterSpacing === 'normal' ? 0 : parseFloat(c.letterSpacing) };
+        });
         // an empty field shows its placeholder: that's the text Figma draws there
         const ph = /^(input|textarea)$/i.test(e.tagName) && !e.value && e.placeholder ? getComputedStyle(e, '::placeholder') : null;
         const style = {
@@ -174,14 +347,30 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
           opacity: +cs.opacity, color: (ph || cs).color, fontSize: parseFloat(cs.fontSize), fontWeight: +cs.fontWeight,
           lineHeight: cs.lineHeight === 'normal' ? null : parseFloat(cs.lineHeight), letterSpacing: cs.letterSpacing === 'normal' ? 0 : parseFloat(cs.letterSpacing),
         };
-        return { id: e.getAttribute('data-figma-id') || e.getAttribute('data-id'), x: b.left - rb.left, y: b.top - rb.top, w: b.width, h: b.height, transformed: cs.transform !== 'none', style };
+        return { id: e.getAttribute('data-figma-id') || e.getAttribute('data-id'), x: b.left - rb.left, y: b.top - rb.top, w: b.width, h: b.height, transformed: cs.transform !== 'none', style, paint, direct: own.has(e) };
       });
       const placeholders = [...root.querySelectorAll('input, textarea')].filter(e => !e.value && e.placeholder).map(e => e.placeholder);
       return { els, text: [root.innerText, ...placeholders].join(' '), w: rb.width, h: rb.height, union, rootId: root.getAttribute('data-figma-id') || root.getAttribute('data-id') };
     }, { s: sel, fw: node.size.x, fh: node.size.y });
     const shot = dom.union ? await page.screenshot({ clip: dom.union, fullPage: true }) : await rootEl.screenshot();
+    // where the page draws each text (as the screenshot shows it), with its font and tag: a text in a font the
+    // page lacks is drawn wider or narrower, its glyphs can leave the box
+    const textRuns = await page.evaluate(({ s, union }) => {
+      const root = document.querySelector(s); if (!root) return [];
+      const o = union ? { left: union.x - scrollX, top: union.y - scrollY } : root.getBoundingClientRect();
+      const out = [], w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (w.nextNode()) {
+        const t = w.currentNode, el = t.parentElement;
+        if (!t.textContent.trim() || !el) continue;
+        const fam = getComputedStyle(el).fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '').toLowerCase();
+        const tag = el.closest('[data-figma-id], [data-id]');
+        const r = document.createRange(); r.selectNodeContents(t);
+        for (const q of r.getClientRects()) out.push({ fam, id: tag && (tag.getAttribute('data-figma-id') || tag.getAttribute('data-id')), x: q.left - o.left, y: q.top - o.top, w: q.width, h: q.height });
+      }
+      return out;
+    }, { s: sel, union: dom.union }).catch(() => []);
     // geometry
-    let expected = figmaBoxes(fig.doc, node, ctx), matchedOn = null;
+    let expected = figmaBoxes(fig.doc, node, ctx), matchedOn = null, swapped = null;
     // a component variant (e.g. its hover state) checked on an instance of that component: the page carries
     // the instance's ids, so match the variant's layers to the instance's by their names
     if (node.type === 'SYMBOL' && dom.rootId && !expected.has(dom.rootId) && !dom.els.some(e => expected.has(e.id))) {
@@ -189,7 +378,11 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
         const inst = fig.locate(dom.rootId);
         const sym = inst.node.type === 'INSTANCE' && fig.doc.node(gid(inst.node.overriddenSymbolID || inst.node.symbolData?.symbolID));
         const set = s => s && (fig.doc.componentSet(s) || s);
-        if (sym && set(sym) === set(node)) { expected = byInstanceIds(expected, figmaBoxes(fig.doc, inst.node, inst.ctx)); matchedOn = dom.rootId; }
+        if (sym && set(sym) === set(node)) {
+          const conv = swappedConverter(fig.doc, inst.node, node);
+          expected = byInstanceIds(figmaBoxes(fig.doc, inst.node, inst.ctx, conv), figmaBoxes(fig.doc, inst.node, inst.ctx));
+          matchedOn = dom.rootId; swapped = { conv, inst };
+        }
       } catch { /* not an instance id: compare as is */ }
     }
     const deviations = [], seen = new Set();
@@ -241,31 +434,94 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       const b = expected.get(e.id);
       if (!b?.style) continue;
       styled++;
-      const d = styleDiff(b.style, e.style, tolerance);
+      let d = styleDiff(b.style, e.style, tolerance);
+      // a text drawn by elements inside the tagged one: their computed style is what shows. The tagged element's
+      // own text style counts only where it draws some of the text itself
+      if (b.style.text && !b.style.mixed && e.paint?.length) {
+        if (!e.direct) d = d.filter(x => !TEXT_PROPS.has(x[0]));
+        for (const p of e.paint) for (const x of textStyleDiff(b.style, p, tolerance)) d.push([x[0], x[1], `${x[2]} (on the <${p.tag}> inside)`, `[data-openfig-text="${p.mark}"]`]);
+      }
       if (d.length) styleDiffs.push({ id: e.id, name: b.name, type: b.type, diffs: d });
     }
-    const sizeOk = Math.abs(dom.w - node.size.x) <= tolerance && Math.abs(dom.h - node.size.y) <= tolerance;
+    const vroot = swapped ? expected.get(matchedOn) : null;
+    const FW = vroot?.w ?? node.size.x, FH = vroot?.h ?? node.size.y;
+    const sizeOk = Math.abs(dom.w - FW) <= tolerance && Math.abs(dom.h - FH) <= tolerance;
     // text present
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const pageText = norm(dom.text);
     // texts entirely outside the frame are clipped away in Figma: nothing to show
-    const inFrame = b => b.x < W && b.y < H && b.x + b.w > 0 && b.y + b.h > 0;
+    const inFrame = b => b.x < FW && b.y < FH && b.x + b.w > 0 && b.y + b.h > 0;
     const missingText = [...expected.values()].filter(b => b.type === 'TEXT' && b.text?.trim() && inFrame(b) && !pageText.includes(norm(b.text).slice(0, 60))).map(b => b.text.slice(0, 60));
-    // pixels vs the render from Figma's geometry
-    const design = PNG.sync.read(await svgToPng(await nodeToSvg(fig.doc, node, { ctx }), { scale: 1 }));
+    // the fonts the design's texts use, as the page has them: a family the page can't draw falls back
+    const families = [...new Set([...expected.values()].filter(b => b.type === 'TEXT' && b.font).map(b => b.font))];
+    const fontAvail = families.length ? await page.evaluate(fams => {
+      const c = document.createElement('canvas').getContext('2d');
+      const width = f => { c.font = `72px ${f}`; return c.measureText('mmmmmmmmmmlli WQ@#0 iI').width; };
+      return Object.fromEntries(fams.map(f => [f, ['monospace', 'serif', 'sans-serif'].some(g => Math.abs(width(`"${f}", ${g}`) - width(g)) > 0.1)]));
+    }, families) : {};
+    const fontsMissing = families.filter(f => !fontAvail[f]);
+    // pixels vs the render from Figma's geometry. Where the design is transparent (a frame without a fill,
+    // an overlay) it shows what is behind it, as it does in the app: the design is laid over the page there.
+    const design = PNG.sync.read(await svgToPng(swapped ? await nodeToSvg(fig.doc, swapped.inst.node, { ctx: swapped.inst.ctx, conv: swapped.conv }) : await nodeToSvg(fig.doc, node, { ctx }), { scale: 1 }));
     const img = PNG.sync.read(shot);
     const fit = (im, w, h) => { const o = new Uint8ClampedArray(w * h * 4); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const sx = Math.min(im.width - 1, Math.floor(x * im.width / w)), sy = Math.min(im.height - 1, Math.floor(y * im.height / h)); const i = (sy * im.width + sx) * 4, j = (y * w + x) * 4, a = im.data[i + 3] / 255; for (let c = 0; c < 3; c++) o[j + c] = im.data[i + c] * a + 255 * (1 - a); o[j + 3] = 255; } return { data: o, width: w, height: h }; };
-    const A = fit(design, design.width, design.height), B = fit(img, design.width, design.height);
-    const diff = new PNG({ width: design.width, height: design.height });
-    let bad = 0;
+    const B = fit(img, design.width, design.height);
+    let clear = 0;
+    for (let i = 3; i < design.data.length; i += 4) if (design.data[i] < 250) clear++;
+    // what the page shows behind the frame's element (hidden for a moment), for the design's transparent parts
+    let back = null;
+    if (clear > design.width * design.height * 0.02) {
+      try {
+        const clip = dom.union || await page.evaluate(q => { const r = document.querySelector(q).getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }; }, sel);
+        await page.evaluate(q => { const e = document.querySelector(q); e.setAttribute('data-openfig-vis', e.style.visibility || ''); e.style.visibility = 'hidden'; }, sel);
+        back = fit(PNG.sync.read(await page.screenshot({ clip, fullPage: true })), design.width, design.height);
+        await page.evaluate(q => { const e = document.querySelector(q); e.style.visibility = e.getAttribute('data-openfig-vis'); e.removeAttribute('data-openfig-vis'); }, sel);
+      } catch { back = null; }
+    }
+    const A = { data: new Uint8ClampedArray(B.data.length), width: design.width, height: design.height };
     for (let i = 0; i < A.data.length; i += 4) {
-      const d = Math.max(Math.abs(A.data[i] - B.data[i]), Math.abs(A.data[i + 1] - B.data[i + 1]), Math.abs(A.data[i + 2] - B.data[i + 2]));
+      const a = design.data[i + 3] / 255;
+      for (let c = 0; c < 3; c++) A.data[i + c] = design.data[i + c] * a + (back ? back.data[i + c] : 255) * (1 - a);
+      A.data[i + 3] = 255;
+    }
+    // compared after a 3×3 blur: image resampling and anti-aliasing (a photo scaled by another filter) aren't differences
+    const Ab = blur3(A), Bb = blur3(B);
+    const diff = new PNG({ width: design.width, height: design.height });
+    const mask = new Uint8Array(design.width * design.height);
+    let bad = 0;
+    for (let i = 0, p = 0; i < A.data.length; i += 4, p++) {
+      const q = p * 3, d = Math.max(Math.abs(Ab[q] - Bb[q]), Math.abs(Ab[q + 1] - Bb[q + 1]), Math.abs(Ab[q + 2] - Bb[q + 2]));
       const g = (A.data[i] * 0.3 + A.data[i + 1] * 0.59 + A.data[i + 2] * 0.11) * 0.35 + 160;
-      if (d > 24) { bad++; diff.data[i] = 255; diff.data[i + 1] = 0; diff.data[i + 2] = 0; } else { diff.data[i] = diff.data[i + 1] = diff.data[i + 2] = g; }
+      if (d > 24) { bad++; mask[p] = 1; diff.data[i] = 255; diff.data[i + 1] = 0; diff.data[i + 2] = 0; } else { diff.data[i] = diff.data[i + 1] = diff.data[i + 2] = g; }
       diff.data[i + 3] = 255;
     }
+    // texts in a font the page doesn't have can't match pixel for pixel: counted apart
+    let fontPx = 0;
+    if (fontsMissing.length) {
+      const lost = new Set(fontsMissing);
+      for (const b of expected.values()) {
+        if (b.type !== 'TEXT' || !lost.has(b.font) || b.rotated) continue;
+        const x0 = Math.max(0, Math.floor(b.x - 2)), y0 = Math.max(0, Math.floor(b.y - 2)), x1 = Math.min(design.width, Math.ceil(b.x + b.w + 2)), y1 = Math.min(design.height, Math.ceil(b.y + b.h + 2));
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const p = y * design.width + x; if (mask[p] === 1) { mask[p] = 2; fontPx++; } }
+      }
+      // and where the page draws them
+      const ids = new Set([...expected].filter(([, b]) => b.type === 'TEXT' && lost.has(b.font)).map(([id]) => id));
+      const fams = new Set(fontsMissing.map(f => f.toLowerCase()));
+      const rects = textRuns.filter(t => fams.has(t.fam) || ids.has(t.id)).map(t => [t.x, t.y, t.w, t.h]);
+      const k = design.width / img.width;
+      for (const [x, y, w, h] of rects) {
+        const x0 = Math.max(0, Math.floor(x * k - 2)), y0 = Math.max(0, Math.floor(y * k - 2)), x1 = Math.min(design.width, Math.ceil((x + w) * k + 2)), y1 = Math.min(design.height, Math.ceil((y + h) * k + 2));
+        for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const p = yy * design.width + xx; if (mask[p] === 1) { mask[p] = 2; fontPx++; } }
+      }
+    }
     const s = Math.min(1, 800 / Math.max(design.width, design.height)), sw = Math.max(8, Math.round(design.width * s)), sh = Math.max(8, Math.round(design.height * s));
-    const similarity = +ssim(fit(design, sw, sh), fit(img, sw, sh)).mssim.toFixed(4);
+    const similarity = +ssim(fit(A, sw, sh), fit(B, sw, sh)).mssim.toFixed(4);
+    // where the differences are, by layer, and which layers verification could check but nobody tagged
+    const rootId = [...expected].find(([, b]) => !b.parent)?.[0];
+    const taggedIds = new Set(dom.els.map(e => e.id).filter(id => expected.has(id)));
+    const regions = diffRegions(mask, design.width, design.height, expected, { tagged: taggedIds, fontsMissing: new Set(fontsMissing) });
+    const coverage = matchedOn ? null : coverageOf(checkableLayers(expected, rootId, W, H), taggedIds, expected, rootId);
+    const unknownTags = [...new Set(dom.els.filter(e => e.id && !expected.has(e.id) && e.id !== dom.rootId).map(e => e.id))];
     const files = {};
     if (outDir) {
       mkdirSync(outDir, { recursive: true });
@@ -274,19 +530,235 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       writeFileSync(files.diff = join(outDir, 'diff.png'), PNG.sync.write(diff));
     }
     const tagged = dom.els.filter(e => expected.has(e.id)).length;
+    if (styleDiffs.length) await explainStyles(page, styleDiffs, { base });
     const pageInfo = await page.evaluate(() => ({
       broken: [...document.images].filter(i => i.complete && !i.naturalWidth && i.getAttribute('src')).map(i => i.getAttribute('src')),
       sideways: document.documentElement.scrollWidth > innerWidth + 1 ? document.documentElement.scrollWidth : null,
     }));
     const problems = { errors: [...errors].slice(0, 10), failed: [...failed].map(u => u.replace(/^file:\/\/\/?/, '')).slice(0, 10), broken: [...new Set(pageInfo.broken)].slice(0, 10), sideways: pageInfo.sideways };
+    const scrolling = stepsRun.length ? null : await checkScrolling(page, fig.doc, node, sel);
     return {
+      scrolling,
       problems,
-      url, selector: sel, steps: stepsRun, matchedOn, frame: { id: frameId || ref, name: node.name, size: [node.size.x, node.size.y] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
+      url, selector: sel, steps: stepsRun, matchedOn, frame: { id: frameId || ref, name: node.name, size: [FW, FH] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
       geometry: { tagged, compared: matched, withinTolerance: within, tolerance, deviations, textMeasuring },
       styles: { compared: styled, deviations: styleDiffs },
-      missingText, pixels: { similarity, differingPct: +(100 * bad / (design.width * design.height)).toFixed(2) }, files,
+      missingText, pixels: { similarity, differingPct: +(100 * bad / (design.width * design.height)).toFixed(2), fontPct: +(100 * fontPx / (design.width * design.height)).toFixed(2), transparentPct: +(100 * clear / (design.width * design.height)).toFixed(1), regions }, files,
+      fonts: { missing: fontsMissing }, coverage, unknownTags,
     };
   } finally { await browser.close(); }
+}
+
+/**
+ * Layers Figma keeps in place while the screen scrolls (fixed) or that stick at its top once reached (sticky),
+ * checked on the page: the window is scrolled and each tagged one must stay (fixed) or hold at the top
+ * (sticky). A sticky header inside an element with overflow hidden or auto scrolls away: that is found here.
+ */
+async function checkScrolling(page, doc, node, sel) {
+  const marked = [];
+  const walk = n => { for (const c of doc.children(n)) { if (c.visible === false) continue; if (c.scrollBehavior === 'STICKY_SCROLLS' || c.scrollBehavior === 'FIXED_WHEN_CHILD_OF_SCROLLING_FRAME') marked.push({ id: idOf(c), name: c.name, kind: c.scrollBehavior === 'STICKY_SCROLLS' ? 'sticky' : 'fixed' }); if (c.type !== 'INSTANCE') walk(c); } };
+  walk(node);
+  if (!marked.length) return null;
+  // the check runs in a window of a browser's height: a frame-tall window has nothing to scroll
+  const vp = page.viewportSize();
+  if (vp && vp.height > 900) { await page.setViewportSize({ width: vp.width, height: 900 }); await page.waitForTimeout(100); }
+  const r = await page.evaluate(async ({ marked, sel }) => {
+    const find = id => document.querySelector(`[data-figma-id="${id}"], [data-id="${id}"]`);
+    const on = marked.filter(m => find(m.id));
+    const room = document.documentElement.scrollHeight - innerHeight;
+    if (!on.length || room < 100) return { on: on.length, room };
+    const root = document.querySelector(sel), top0 = root ? root.getBoundingClientRect().top : 0;
+    const before = on.map(m => find(m.id).getBoundingClientRect().top - top0);
+    const by = Math.min(1000, room);
+    scrollTo(0, scrollY + by);
+    await new Promise(res => requestAnimationFrame(() => requestAnimationFrame(res)));
+    await new Promise(res => setTimeout(res, 150));
+    const moved = scrollY;
+    const after = on.map(m => find(m.id).getBoundingClientRect().top);
+    scrollTo(0, 0);
+    return { on: on.length, room, by: moved, items: on.map((m, i) => ({ ...m, before: Math.round(before[i]), after: Math.round(after[i]) })) };
+  }, { marked, sel }).catch(() => null);
+  if (!r?.items) return { marked: marked.length, tagged: r?.on || 0, scrolled: 0 };
+  // fixed: where it was; sticky: where it was until it reaches the top, then at the top
+  const failed = r.items.filter(m => { const want = m.kind === 'fixed' ? m.before : Math.max(0, m.before - r.by); return Math.abs(m.after - want) > 2; })
+    .map(m => ({ ...m, expected: m.kind === 'fixed' ? m.before : Math.max(0, m.before - r.by) }));
+  return { marked: marked.length, tagged: r.items.length, scrolled: r.by, failed };
+}
+
+/**
+ * The screen a node is shown on, for the browser's viewport: the top-level frame it is part of, the screen
+ * that opens it as an overlay, or, for a component variant (a state), a screen that uses the component.
+ * Null when the node is a screen itself (or nothing better is found).
+ */
+/** The screen the first of these elements (Figma ids, instance paths too) is on, through components using it. */
+export function screenOf(doc, ids, self) {
+  for (const id of ids) {
+    const m = String(id).match(/^I?(\d+:\d+)/);
+    const n = m && doc.node(m[1]);
+    if (!n) continue;
+    const s = screenFor(doc, n, idOf(n));
+    if (s && s !== self) return s;
+    // a layer inside a component: the screens that use the component
+    let c = n;
+    while (c && c.type !== 'SYMBOL' && c.type !== 'CANVAS') c = doc.parent(c);
+    const viaComponent = c?.type === 'SYMBOL' ? screenFor(doc, c, idOf(c)) : null;
+    if (viaComponent && viaComponent !== self) return viaComponent;
+  }
+  return null;
+}
+
+export function screenFor(doc, node, ref) {
+  const topFrame = n => {
+    let c = n, best = null;
+    while (c && c.type !== 'CANVAS') { const p = doc.parent(c); if (c.type !== 'SECTION' && (!p || p.type === 'CANVAS' || p.type === 'SECTION')) best = c; c = p; }
+    return best;
+  };
+  const isScreen = n => n && n.type === 'FRAME' && !n.isStateGroup && !doc.isInternal(n);
+  const m = typeof ref === 'string' && ref.trim().match(/^I(\d+:\d+);/);
+  const base = m ? doc.node(m[1]) || node : node;
+  const top = topFrame(base);
+  if (top && top !== node && isScreen(top)) return top;
+  if (top !== node && !(node.type === 'SYMBOL' || doc.componentSet(node))) return null;
+  // an overlay: the screen whose layer opens it
+  const id = gid(node.guid);
+  for (const n of doc.nodes) {
+    for (const it of n.prototypeInteractions || []) for (const a of it.actions || []) {
+      if (gid(a.transitionNodeID) !== id || !['OVERLAY', 'SWAP'].includes(a.navigationType)) continue;
+      const t = topFrame(n);
+      if (isScreen(t) && t !== node) return t;
+    }
+  }
+  // a component variant: a screen with an instance of the component
+  const set = node.type === 'SYMBOL' ? (doc.componentSet(node) || node) : node.isStateGroup ? node : null;
+  if (set) {
+    let syms = new Set(set.isStateGroup ? doc.children(set).map(c => gid(c.guid)) : [gid(set.guid)]);
+    const seen = new Set(syms);
+    for (let depth = 0; depth < 4 && syms.size; depth++) {
+      const next = new Set();
+      for (const n of doc.nodes) {
+        if (n.type !== 'INSTANCE' || !syms.has(gid(n.symbolData?.symbolID))) continue;
+        const t = topFrame(n);
+        if (isScreen(t)) return t;
+        let c = doc.parent(n);
+        while (c && c.type !== 'SYMBOL' && c.type !== 'CANVAS') c = doc.parent(c);
+        if (c?.type !== 'SYMBOL') continue;
+        const cs = doc.componentSet(c);
+        for (const s of cs ? doc.children(cs) : [c]) { const k = gid(s.guid); if (!seen.has(k)) { seen.add(k); next.add(k); } }
+      }
+      syms = next;
+    }
+  }
+  return null;
+}
+
+/** 3×3 box blur of an RGBA image's colors (Float32 RGB). */
+function blur3({ width: w, height: h, data }) {
+  const tmp = new Float32Array(w * h * 3), out = new Float32Array(w * h * 3);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const x0 = x > 0 ? x - 1 : 0, x1 = x < w - 1 ? x + 1 : w - 1, n = x1 - x0 + 1, o = (y * w + x) * 3;
+    for (let c = 0; c < 3; c++) { let s = 0; for (let k = x0; k <= x1; k++) s += data[(y * w + k) * 4 + c]; tmp[o + c] = s / n; }
+  }
+  for (let y = 0; y < h; y++) {
+    const y0 = y > 0 ? y - 1 : 0, y1 = y < h - 1 ? y + 1 : h - 1, n = y1 - y0 + 1;
+    for (let x = 0; x < w; x++) { const o = (y * w + x) * 3; for (let c = 0; c < 3; c++) { let s = 0; for (let k = y0; k <= y1; k++) s += tmp[(k * w + x) * 3 + c]; out[o + c] = s / n; } }
+  }
+  return out;
+}
+
+const SHAPES = new Set(['VECTOR', 'BOOLEAN_OPERATION', 'ELLIPSE', 'STAR', 'LINE', 'REGULAR_POLYGON', 'RECTANGLE', 'ROUNDED_RECTANGLE']);
+const painted = b => (b.style?.background && b.style.background !== 'none') || b.style?.border || b.style?.shadow;
+
+/**
+ * The layers verification can check, by kind: every text, the frame's sections (its direct children) and
+ * every painted box (fill, border or shadow) that isn't a part of an icon or an illustration.
+ */
+export function checkableLayers(boxes, rootId, W, H) {
+  const kids = new Map();
+  for (const [id, b] of boxes) if (b.parent) { if (!kids.has(b.parent)) kids.set(b.parent, []); kids.get(b.parent).push(id); }
+  const memo = new Map();
+  // [has a text, only shapes] for a layer's subtree
+  const sub = id => {
+    if (memo.has(id)) return memo.get(id);
+    const b = boxes.get(id), ch = kids.get(id) || [];
+    let text = b.type === 'TEXT' && !!b.text?.trim(), shapes = ch.length ? b.type !== 'TEXT' : SHAPES.has(b.type);
+    for (const k of ch) { const [t, s] = sub(k); text = text || t; shapes = shapes && s; }
+    const r = [text, shapes]; memo.set(id, r); return r;
+  };
+  // an icon or an illustration: shapes only, or small without text
+  const graphic = id => { const b = boxes.get(id), [t, s] = sub(id); return !t && b.type !== 'TEXT' && ((kids.get(id)?.length && s) || (b.w <= 64 && b.h <= 64)); };
+  const inFrame = b => b.w > 0 && b.h > 0 && b.x < W && b.y < H && b.x + b.w > 0 && b.y + b.h > 0;
+  const out = { texts: [], sections: [], boxes: [] };
+  const walk = (id, inGraphic) => {
+    const b = boxes.get(id);
+    if (!b) return;
+    if (id !== rootId && inFrame(b)) {
+      if (b.type === 'TEXT') { if (b.text?.trim() && !inGraphic) out.texts.push(id); }
+      else if (b.parent === rootId) out.sections.push(id);
+      else if (!inGraphic && painted(b) && b.w >= 2 && b.h >= 2) out.boxes.push(id);
+    }
+    const g = inGraphic || (id !== rootId && graphic(id));
+    for (const k of kids.get(id) || []) walk(k, g);
+  };
+  walk(rootId, false);
+  return out;
+}
+
+/**
+ * Tagged, or drawn by a tagged element: a wrapper with the same box as its tagged parent or child (a group
+ * around one panel) is one element on the page, which carries one of the two ids.
+ */
+export function coverageOf(layers, tagged, boxes, rootId) {
+  const same = (a, b) => a && b && Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1 && Math.abs(a.w - b.w) <= 1 && Math.abs(a.h - b.h) <= 1;
+  const kids = new Map();
+  for (const [id, b] of boxes) if (b.parent) { if (!kids.has(b.parent)) kids.set(b.parent, []); kids.get(b.parent).push(id); }
+  const down = id => (kids.get(id) || []).some(k => same(boxes.get(k), boxes.get(id)) && (tagged.has(k) || down(k)));
+  const covered = id => {
+    if (tagged.has(id)) return true;
+    for (let c = id, p = boxes.get(id)?.parent; p && same(boxes.get(p), boxes.get(c)); c = p, p = boxes.get(p)?.parent) if (tagged.has(p) || p === rootId) return true;
+    return boxes.get(id)?.type !== 'TEXT' && down(id);
+  };
+  const part = ids => ({ total: ids.length, tagged: ids.filter(covered).length, untagged: ids.filter(id => !covered(id)).map(id => ({ id, name: boxes.get(id).name, type: boxes.get(id).type, text: boxes.get(id).text })) });
+  return { texts: part(layers.texts), sections: part(layers.sections), boxes: part(layers.boxes) };
+}
+
+/**
+ * Where the differing pixels are: connected regions of the diff (on an 8px grid), largest first, each named
+ * by the smallest layer that contains it. mask: 1 = differs, 2 = differs inside a text whose font is missing.
+ */
+export function diffRegions(mask, w, h, boxes, { tagged = new Set(), fontsMissing = new Set(), cell = 8, max = 8 } = {}) {
+  const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell);
+  const cnt = new Uint32Array(gw * gh), font = new Uint32Array(gw * gh);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const m = mask[y * w + x]; if (m) { const k = ((y / cell) | 0) * gw + ((x / cell) | 0); cnt[k]++; if (m === 2) font[k]++; } }
+  const bad = cnt.map(c => (c >= cell * cell * 0.08 ? 1 : 0));
+  const seen = new Uint8Array(gw * gh), regions = [];
+  for (let i = 0; i < bad.length; i++) {
+    if (!bad[i] || seen[i]) continue;
+    let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1, px = 0, fpx = 0;
+    const stack = [i]; seen[i] = 1;
+    while (stack.length) {
+      const j = stack.pop(), gx = j % gw, gy = (j / gw) | 0;
+      px += cnt[j]; fpx += font[j];
+      if (gx < x0) x0 = gx; if (gy < y0) y0 = gy; if (gx > x1) x1 = gx; if (gy > y1) y1 = gy;
+      for (const [nx, ny] of [[gx + 1, gy], [gx - 1, gy], [gx, gy + 1], [gx, gy - 1]]) {
+        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+        const k = ny * gw + nx; if (bad[k] && !seen[k]) { seen[k] = 1; stack.push(k); }
+      }
+    }
+    if (px < 24) continue;
+    regions.push({ x: x0 * cell, y: y0 * cell, w: Math.min(w, (x1 + 1) * cell) - x0 * cell, h: Math.min(h, (y1 + 1) * cell) - y0 * cell, px, fontOnly: fpx >= px * 0.9 });
+  }
+  regions.sort((a, b) => (a.fontOnly - b.fontOnly) || b.px - a.px);
+  const list = [...boxes].filter(([, b]) => !b.rotated && b.w > 0 && b.h > 0);
+  for (const r of regions.slice(0, max)) {
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    const contains = b => b.x <= r.x + 2 && b.y <= r.y + 2 && b.x + b.w >= r.x + r.w - 2 && b.y + b.h >= r.y + r.h - 2;
+    const around = b => b.x <= cx && b.y <= cy && b.x + b.w >= cx && b.y + b.h >= cy;
+    let best = null;
+    for (const [id, b] of list) if (contains(b) && (!best || b.w * b.h < best[1].w * best[1].h)) best = [id, b];
+    if (!best) for (const [id, b] of list) if (around(b) && (!best || b.w * b.h < best[1].w * best[1].h)) best = [id, b];
+    if (best) { const [id, b] = best; r.layer = { id, name: b.name, type: b.type, text: b.text, tagged: tagged.has(id), font: b.font, fontMissing: fontsMissing.has(b.font) }; }
+  }
+  return regions.slice(0, max);
 }
 
 /**
@@ -362,16 +834,131 @@ export function styleDiff(f, p, tolerance = 0.5) {
   else if (!f.border && p.border) out.push(['border', 'none', `${p.border}px`]);
   if (!!f.shadow !== !!p.shadow) out.push(['shadow', f.shadow ? 'drop shadow' : 'none', p.shadow ? 'shadow' : 'none']);
   if (p.opacity != null && Math.abs((f.opacity ?? 1) - p.opacity) > 0.02) out.push(['opacity', String(f.opacity ?? 1), String(p.opacity)]);
-  if (f.text && !f.mixed) {
-    const pc = parseColor(p.color);
-    if (f.color && !sameColor(f.color, pc)) out.push(['color', fmtColor(f.color), fmtColor(pc)]);
-    num('font-size', f.fontSize, p.fontSize);
-    if (f.fontWeight && p.fontWeight && Math.abs(f.fontWeight - p.fontWeight) >= 100) out.push(['font-weight', String(f.fontWeight), String(p.fontWeight)]);
-    if (f.lineHeight != null) num('line-height', f.lineHeight, p.lineHeight);
-    // letter spacing adds up along the line: compare it closely
-    if (f.letterSpacing != null && p.letterSpacing != null && Math.abs(f.letterSpacing - p.letterSpacing) > 0.05) out.push(['letter-spacing', `${+f.letterSpacing.toFixed(2)}px`, `${+p.letterSpacing.toFixed(2)}px`]);
-  }
+  if (f.text && !f.mixed) out.push(...textStyleDiff(f, p, tolerance));
   return out;
+}
+
+const TEXT_PROPS = new Set(['color', 'font-size', 'font-weight', 'line-height', 'letter-spacing']);
+/** [property, Figma value, page value] for the text style (color and typography) the page draws differently. */
+export function textStyleDiff(f, p, tolerance = 0.5) {
+  const out = [];
+  const num = (k, fv, pv) => { if (fv != null && pv != null && Math.abs(fv - pv) > tolerance) out.push([k, `${+fv.toFixed(2)}px`, `${+pv.toFixed(2)}px`]); };
+  const pc = parseColor(p.color);
+  if (f.color && !sameColor(f.color, pc)) out.push(['color', fmtColor(f.color), fmtColor(pc)]);
+  num('font-size', f.fontSize, p.fontSize);
+  if (f.fontWeight && p.fontWeight && Math.abs(f.fontWeight - p.fontWeight) >= 100) out.push(['font-weight', String(f.fontWeight), String(p.fontWeight)]);
+  if (f.lineHeight != null) num('line-height', f.lineHeight, p.lineHeight);
+  // letter spacing adds up along the line: compare it closely
+  if (f.letterSpacing != null && p.letterSpacing != null && Math.abs(f.letterSpacing - p.letterSpacing) > 0.05) out.push(['letter-spacing', `${+f.letterSpacing.toFixed(2)}px`, `${+p.letterSpacing.toFixed(2)}px`]);
+  return out;
+}
+
+// the CSS properties (longhands and the shorthands that set them) behind each compared style
+const CSS_SOURCES = {
+  'border-radius': ['border-radius', 'border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius'],
+  background: ['background', 'background-color'],
+  border: ['border', 'border-width', 'border-style', ...['top', 'right', 'bottom', 'left'].flatMap(s => [`border-${s}`, `border-${s}-width`, `border-${s}-style`]), 'outline', 'outline-width', 'outline-style'],
+  shadow: ['box-shadow', 'filter', 'text-shadow'],
+  opacity: ['opacity'],
+  color: ['color'],
+  'font-size': ['font-size', 'font'],
+  'font-weight': ['font-weight', 'font'],
+  'line-height': ['line-height', 'font'],
+  'letter-spacing': ['letter-spacing'],
+  'text stroke': ['-webkit-text-stroke', '-webkit-text-stroke-width'],
+};
+const INHERITED = new Set(['color', 'font-size', 'font-weight', 'line-height', 'letter-spacing', 'text stroke']);
+
+/**
+ * The CSS rule each differing value comes from, as the browser's cascade picked it: the element's own rules and
+ * style attribute, then, for an inherited property, its ancestors'. A global rule, a reset or a library's class
+ * that overrides the code shows by name and file. Added to each diff as its 5th entry; Chromium's DevTools
+ * protocol only (the check stands without it).
+ */
+async function explainStyles(page, list, { base, max = 60 } = {}) {
+  let cdp;
+  try { cdp = await page.context().newCDPSession(page); } catch { return; }
+  try {
+    const sheets = new Map(), owners = new Map(), matched = new Map();
+    cdp.on('CSS.styleSheetAdded', e => sheets.set(e.header.styleSheetId, e.header));
+    await cdp.send('DOM.enable');
+    await cdp.send('CSS.enable');
+    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+    const short = s => {
+      let p = String(s).split(/[?#]/)[0];
+      if (/^file:/i.test(p)) { try { p = decodeURIComponent(new URL(p).pathname).replace(/^\/([a-zA-Z]:)/, '$1'); } catch { /* keep it */ } }
+      else p = p.replace(/^[a-z]+:\/\/[^/]+\//i, '');
+      const b = String(base || '').replace(/\\/g, '/').replace(/\/$/, '') + '/';
+      const q = p.replace(/\\/g, '/');
+      return b.length > 1 && q.toLowerCase().startsWith(b.toLowerCase()) ? q.slice(b.length) : q;
+    };
+    const where = async rule => {
+      if (rule.origin === 'user-agent') return "the browser's default style";
+      const h = sheets.get(rule.styleSheetId);
+      if (!h) return '';
+      let file = h.sourceURL && !h.isInline ? short(h.sourceURL) : '';
+      // a <style> a dev server or a CSS-in-JS library put in the page: its element says which file or library
+      if (!file && h.ownerNode) {
+        if (!owners.has(h.ownerNode)) {
+          const { node } = await cdp.send('DOM.describeNode', { backendNodeId: h.ownerNode }).catch(() => ({}));
+          const at = {}; for (let i = 0; i < (node?.attributes || []).length; i += 2) at[node.attributes[i]] = node.attributes[i + 1];
+          owners.set(h.ownerNode, at);
+        }
+        const at = owners.get(h.ownerNode);
+        file = at['data-vite-dev-id'] ? short(at['data-vite-dev-id']) : at['data-emotion'] != null ? 'a CSS-in-JS style (emotion)' : at['data-styled'] != null ? 'a CSS-in-JS style (styled-components)' : h.isInline ? `a <style> in ${short(h.sourceURL) || 'the page'}` : '';
+      }
+      const line = rule.style?.range ? rule.style.range.startLine + 1 + (h.isInline ? h.startLine || 0 : 0) : null;
+      return file && line && !/^a /.test(file) ? `${file}:${line}` : file;
+    };
+    const winner = (styles, names) => {
+      let win = null, imp = null;
+      for (const st of styles) for (const p of st.style?.cssProperties || []) {
+        if (!names.includes(p.name) || p.disabled || p.parsedOk === false || p.implicit) continue;
+        if (p.important) imp = { ...st, p }; else win = { ...st, p };
+      }
+      return imp || win;
+    };
+    const styles = m => [...(m.matchedCSSRules || []).map(r => ({ rule: r.rule, style: r.rule.style })), ...(m.inlineStyle ? [{ inline: true, style: m.inlineStyle }] : [])];
+    const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+    let n = 0;
+    for (const s of list) for (const d of s.diffs) {
+      if (n >= max) return;
+      const names = CSS_SOURCES[d[0]];
+      if (!names) continue;
+      const sel = d[3] || `[data-figma-id="${s.id}"], [data-id="${s.id}"]`;
+      if (!matched.has(sel)) {
+        const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: sel }).catch(() => ({}));
+        matched.set(sel, nodeId ? await cdp.send('CSS.getMatchedStylesForNode', { nodeId }).catch(() => null) : null);
+      }
+      const m = matched.get(sel);
+      if (!m) continue;
+      n++;
+      let w = winner(styles(m), names), inherited = false;
+      if (!w && INHERITED.has(d[0])) for (const a of m.inherited || []) { w = winner(styles(a), names); if (w) { inherited = true; break; } }
+      if (!w) { d[4] = 'no rule sets it (the initial value)'; continue; }
+      const decl = `${w.p.name}: ${cut(String(w.p.value), 50)}${w.p.important ? ' !important' : ''}`;
+      const rule = w.inline ? `style="${decl}"` : `${cut(w.rule.selectorList?.text || '?', 60)} { ${decl} }`;
+      const at = w.inline ? (inherited ? "an ancestor's style attribute" : '') : await where(w.rule);
+      d[4] = `${inherited ? 'inherited from ' : ''}\`${rule.replace(/\|/g, '\\|')}\`${at ? ` — ${at.replace(/\|/g, '\\|')}` : ''}`;
+    }
+  } catch { /* the explanation is extra: the check stands without it */ }
+  finally { await cdp.detach().catch(() => { }); }
+}
+
+/** Whether the check passed, and what is left when it didn't. */
+export function verdict(r) {
+  const reasons = [], cov = r.coverage, pr = r.problems || {};
+  const own = +(r.pixels.differingPct - (r.pixels.fontPct || 0)).toFixed(2);
+  if (!r.page.sizeOk) reasons.push('the frame size');
+  if (r.geometry.deviations.length) reasons.push(`${r.geometry.deviations.length} element${r.geometry.deviations.length > 1 ? 's' : ''} off`);
+  if (r.styles.deviations.length) reasons.push(`${r.styles.deviations.length} element${r.styles.deviations.length > 1 ? 's' : ''} styled differently`);
+  if (r.missingText.length) reasons.push(`${r.missingText.length} text${r.missingText.length > 1 ? 's' : ''} missing`);
+  if ((pr.broken || []).length || (pr.failed || []).length || (pr.errors || []).length || pr.sideways) reasons.push('page problems');
+  if (own >= 1) reasons.push(`${own}% of the pixels differ (outside texts in fallback fonts)`);
+  if (r.scrolling?.failed?.length) reasons.push(`${r.scrolling.failed.length} sticky / fixed element${r.scrolling.failed.length > 1 ? 's' : ''} scroll${r.scrolling.failed.length > 1 ? '' : 's'} away`);
+  if (!r.geometry.tagged) reasons.push('nothing tagged');
+  else if (cov && (cov.texts.untagged.length || cov.sections.untagged.length)) reasons.push(`${cov.texts.untagged.length + cov.sections.untagged.length} texts / sections not tagged, so not checked`);
+  return { done: !reasons.length, reasons, own };
 }
 
 /** Human/agent-readable report. */
@@ -382,10 +969,18 @@ export function verifyReport(r, { full = false } = {}) {
   if (r.steps?.length) L.push(`- Compared after: ${r.steps.join(' → ')}`);
   if (r.matchedOn) L.push(`- The component variant's layers were matched by name to the instance ${r.matchedOn} on the page`);
   L.push(`- Frame size: Figma ${r.frame.size.map(v => +v.toFixed(2)).join('×')}, page ${r.page.size.join('×')} ${r.page.sizeOk ? '✓' : '✗'}`);
-  L.push(`- Elements tagged with data-figma-id: ${r.geometry.tagged}${r.geometry.tagged ? '' : ' — tag your elements with the Figma ids (data-figma-id="…", see spec.json / data-id in the export) so they can be checked'}`);
+  const cov = r.coverage;
+  const fmtPart = p => `${p.tagged}/${p.total}`;
+  if (cov) {
+    const total = cov.texts.total + cov.sections.total + cov.boxes.total, tagged = cov.texts.tagged + cov.sections.tagged + cov.boxes.tagged;
+    L.push(`- Checked: ${tagged} of the ${total} layers there are to check (texts ${fmtPart(cov.texts)}, sections ${fmtPart(cov.sections)}, painted boxes ${fmtPart(cov.boxes)}). Only elements tagged data-figma-id are compared: an untagged layer is not checked at all.`);
+  } else L.push(`- Elements tagged with data-figma-id: ${r.geometry.tagged}${r.geometry.tagged ? '' : ' — tag your elements with the Figma ids (data-figma-id="…", see spec.json / data-id in the export) so they can be checked'}`);
+  if (r.unknownTags?.length) L.push(`- ${r.unknownTags.length} tagged id${r.unknownTags.length > 1 ? 's are' : ' is'} not a layer of this frame: ${r.unknownTags.slice(0, cap(8)).join(', ')}${r.unknownTags.length > cap(8) ? ' …' : ''} (a typo, or a layer of another frame or state: verify that one with its own id)`);
   L.push(`- Geometry: ${r.geometry.withinTolerance}/${r.geometry.compared} within ${r.geometry.tolerance}px of Figma${r.geometry.textMeasuring?.length ? `; ${r.geometry.textMeasuring.length} more differ only by how the browser measures text (hug-width texts up to 2px, and the boxes beside / around them by no more than that: expected with real fonts, nothing to fix${r.files?.report ? `, listed in ${r.files.report}` : ''})` : ''}`);
-  L.push(`- Pixels vs the design: similarity ${r.pixels.similarity} (1 = identical), ${r.pixels.differingPct}% of pixels differ visibly${r.files.diff ? ` — diff image: ${r.files.diff} (red = different)` : ''}`);
   L.push(`- Styles: ${r.styles.compared - r.styles.deviations.length}/${r.styles.compared} tagged elements render with Figma's radius, background, border, shadow, opacity and text style`);
+  const px = r.pixels, own = +(px.differingPct - (px.fontPct || 0)).toFixed(2);
+  L.push(`- Pixels vs the design: similarity ${px.similarity} (1 = identical), ${px.differingPct}% of pixels differ visibly${px.fontPct ? ` (${px.fontPct}% inside texts drawn in a fallback font, ${own}% elsewhere)` : ''}${r.files.diff ? ` — diff image: ${r.files.diff} (red = different)` : ''}${px.transparentPct >= 5 ? `. ${px.transparentPct}% of the frame is transparent in the design: there the page behind it counts` : ''}`);
+  if (r.fonts?.missing?.length) L.push(`- Fonts the page doesn't have (its texts are drawn in a fallback font): ${r.fonts.missing.join(', ')}. If the export has the files (assets/fonts, fonts.css), load them with @font-face; if not, they are missing on this machine: tell the user.`);
   if (r.missingText.length) L.push(`- Text missing from the page: ${r.missingText.slice(0, cap(15)).map(t => `"${t}"`).join(', ')}${r.missingText.length > cap(15) ? ` …+${r.missingText.length - 15}` : ''}`);
   const pr = r.problems || {};
   const pageProblems = [
@@ -393,23 +988,47 @@ export function verifyReport(r, { full = false } = {}) {
     ...(pr.errors || []).map(e => `console error: ${e}`), ...(pr.sideways ? [`the page scrolls sideways (${pr.sideways}px wide content)`] : []),
   ];
   if (pageProblems.length) L.push('', '## Page problems', ...pageProblems.map(x => `- ${x}`));
+  const sc = r.scrolling;
+  if (sc?.failed?.length) {
+    L.push('', `## Doesn't stay in place when the page scrolls (scrolled ${sc.scrolled}px)`);
+    for (const m of sc.failed) L.push(`- ${m.id} "${m.name}": ${m.kind} in Figma (${m.kind === 'fixed' ? 'stays where it is' : 'sticks at the top once reached'}), so at ${m.expected}px from the window's top; the page has it at ${m.after}px`);
+    L.push(`An ancestor with overflow hidden / auto / clip (or a transform) stops position: sticky; position: sticky needs top: 0; position: fixed needs no transformed ancestor.`);
+  } else if (sc && sc.tagged && sc.scrolled) L.push(`- Scrolling: ${sc.tagged} sticky / fixed element${sc.tagged > 1 ? 's' : ''} stay in place when the page scrolls ✓`);
+  else if (sc && sc.marked && !sc.tagged) L.push(`- Scrolling: ${sc.marked} layer${sc.marked > 1 ? 's are' : ' is'} sticky / fixed in Figma but not tagged on the page, so not checked`);
   if (r.geometry.deviations.length) {
     L.push('', `## Elements off by more than ${r.geometry.tolerance}px (largest first)`, '| id | layer | Figma x,y,w,h | page x,y,w,h | off by |', '|---|---|---|---|---|');
     for (const d of r.geometry.deviations.slice(0, cap(40))) L.push(`| ${d.id} | ${d.type} "${String(d.name).slice(0, 40)}" | ${d.figma.join(', ')} | ${d.page.join(', ')} | ${d.err}px |`);
     if (r.geometry.deviations.length > cap(40)) L.push(more(r.geometry.deviations.length - 40));
   }
   if (r.styles.deviations.length) {
-    L.push('', '## Styles that differ from Figma', '| id | layer | property | Figma | page |', '|---|---|---|---|---|');
+    const by = r.styles.deviations.some(s => s.diffs.some(d => d[4]));
+    L.push('', '## Styles that differ from Figma', `| id | layer | property | Figma | page |${by ? ' set by (the CSS rule the page\'s value comes from) |' : ''}`, `|---|---|---|---|---|${by ? '---|' : ''}`);
     let rows = 0;
-    for (const s of r.styles.deviations) for (const [prop, fv, pv] of s.diffs) if (rows++ < cap(60)) L.push(`| ${s.id} | ${s.type} "${String(s.name).slice(0, 40)}" | ${prop} | ${fv} | ${pv} |`);
+    for (const s of r.styles.deviations) for (const [prop, fv, pv, , src] of s.diffs) if (rows++ < cap(60)) L.push(`| ${s.id} | ${s.type} "${String(s.name).slice(0, 40)}" | ${prop} | ${fv} | ${pv} |${by ? ` ${src || ''} |` : ''}`);
     if (rows > cap(60)) L.push(more(rows - 60));
+    if (by) L.push('', GLOBAL_STYLES_NOTE);
     L.push('', UI_LIBRARY_NOTE);
   }
-  if (full && r.geometry.textMeasuring?.length) {
-    L.push('', '## Differences from text measuring only (not errors)', '| id | layer | Figma x,y,w,h | page x,y,w,h |', '|---|---|---|---|');
-    for (const d of r.geometry.textMeasuring) L.push(`| ${d.id} | ${d.type} "${String(d.name).slice(0, 40)}" | ${d.figma.join(', ')} | ${d.page.join(', ')} |`);
+  const regions = (px.regions || []).filter(g => !g.fontOnly);
+  if (regions.length && own >= 0.2) {
+    L.push('', '## Where the pixels differ (largest first; open the diff image to see them)');
+    for (const g of regions) {
+      const l = g.layer;
+      L.push(`- ${g.w}×${g.h} at ${g.x},${g.y}: ${l ? `in ${l.type} "${String(l.text || l.name).replace(/\s+/g, ' ').slice(0, 50)}" (${l.id})${l.tagged ? '' : ', not tagged'}` : 'across several layers'}`);
+    }
+    L.push('Compare these areas with the design (diff and design images, the values in spec.json): a missing or wrong image, icon, color, border, shadow, gap or text. Tag the layers named here to get their exact differences.');
   }
-  const done = r.page.sizeOk && r.geometry.tagged > 0 && !r.geometry.deviations.length && !r.styles.deviations.length && !r.missingText.length && !pageProblems.length && r.pixels.differingPct < 1;
-  L.push('', done ? 'Result: matches the design.' : 'Result: fix the items above (use the exact values from get_frame / spec.json), then verify again.');
+  if (cov && (cov.texts.untagged.length || cov.sections.untagged.length)) {
+    L.push('', '## Not checked: layers without a data-figma-id tag');
+    if (cov.sections.untagged.length) L.push(`- Sections (${cov.sections.untagged.length}): ${cov.sections.untagged.slice(0, cap(12)).map(u => `"${u.name}" (${u.id})`).join(', ')}${cov.sections.untagged.length > cap(12) ? ' …' : ''}`);
+    if (cov.texts.untagged.length) L.push(`- Texts (${cov.texts.untagged.length}): ${cov.texts.untagged.slice(0, cap(15)).map(u => `"${String(u.text || u.name).replace(/\s+/g, ' ').slice(0, 30)}" (${u.id})`).join(', ')}${cov.texts.untagged.length > cap(15) ? ' …' : ''}`);
+    if (cov.boxes.untagged.length) L.push(`- Painted boxes (${cov.boxes.untagged.length}): ${cov.boxes.untagged.slice(0, cap(10)).map(u => `${u.type} "${u.name}" (${u.id})`).join(', ')}${cov.boxes.untagged.length > cap(10) ? ' …' : ''}`);
+    L.push('Tag each one on the element that draws it (data-figma-id="<id>"; in a component used several times, pass the id in as a prop) and verify again.');
+    if (cov.texts.untagged.length) L.push('A text drawn by the same element as its box (a button\'s or a link\'s label) can\'t carry a second id: wrap the text in a <span> and tag the span with the text\'s id.');
+  }
+  const { reasons } = verdict(r);
+  L.push('', !reasons.length
+    ? `Result: matches the design${cov ? ' (every text and section checked)' : ''}.${r.fonts?.missing?.length ? ` Texts in ${r.fonts.missing.join(', ')} are drawn in a fallback font.` : ''}`
+    : `Result: not done — ${reasons.join(', ')}. Fix them from the exact values (get_frame / spec.json) and verify again.`);
   return L.join('\n');
 }

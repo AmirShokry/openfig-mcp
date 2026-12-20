@@ -14,6 +14,8 @@ export const TRIGGER_PSEUDO = { ON_HOVER: ':hover', MOUSE_ENTER: ':hover', MOUSE
 const KEYS = { 8: 'Backspace', 9: 'Tab', 13: 'Enter', 16: 'Shift', 17: 'Control', 18: 'Alt', 27: 'Escape', 32: 'Space', 33: 'PageUp', 34: 'PageDown', 35: 'End', 36: 'Home', 37: 'ArrowLeft', 38: 'ArrowUp', 39: 'ArrowRight', 40: 'ArrowDown', 46: 'Delete', 91: 'Meta', 93: 'Meta' };
 const keyName = c => KEYS[c] || (c >= 65 && c <= 90 ? String.fromCharCode(c) : c >= 48 && c <= 57 ? String.fromCharCode(c) : c >= 112 && c <= 123 ? `F${c - 111}` : `key${c}`);
 const TRANSITION_TEXT = t => (t || 'INSTANT_TRANSITION').replace('INSTANT_TRANSITION', 'instant').toLowerCase().replace(/_/g, ' ');
+// a layer's override key: the same in the component and in every instance of it (as in convert.mjs)
+const keyOf = raw => (raw.overrideKey && raw.overrideKey.sessionID !== NULL_GUID ? gid(raw.overrideKey) : idOf(raw));
 
 // ------------------------------------------------------------------ variable / expression text
 export function variableName(doc, vid) {
@@ -136,7 +138,7 @@ export function describeAction(doc, a) {
     return { action: nt === 'SWAP' ? 'SWAP_OVERLAY' : 'OVERLAY', target, overlay, ...base,
       text: `${what} "${target?.name}" (${target?.id})${overlay ? ` — position ${overlay.position.toLowerCase().replace(/_/g, ' ')}${overlay.closeOnOutsideClick ? ', closes on outside click' : ''}${overlay.backdrop ? `, backdrop ${overlay.backdrop}` : ''}` : ''}${anim}` };
   }
-  if (nt === 'SCROLL_TO') return { action: 'SCROLL_TO', target, offset: a.extraScrollOffset ? { x: r2(a.extraScrollOffset.x), y: r2(a.extraScrollOffset.y) } : undefined, ...base, text: `scrolls to "${target?.name}" (${target?.id})${anim}` };
+  if (nt === 'SCROLL_TO') return { action: 'SCROLL_TO', target, offset: a.extraScrollOffset ? { x: r2(a.extraScrollOffset.x), y: r2(a.extraScrollOffset.y) } : undefined, ...base, text: target ? `scrolls to "${target.name}" (${target.id})${anim}` : 'scrolls to a layer that is no longer in the file (the link has no target)' };
   // a link to another variant of the same component set is a variant change ("Change to"), not navigation
   const tnode = target ? doc.node(target.id) : null;
   const isVariant = tnode?.type === 'SYMBOL' && doc.componentSet(tnode);
@@ -294,10 +296,11 @@ export function variantStates(doc, converter, ConverterClass) {
     return usedChains.get(key);
   };
   const push = (root, info, from, to, extra) => {
-    const k = `${idOf(root)}>${idOf(to)}>${extra.trigger}>${(extra.pseudo || []).join()}`;
+    const k = `${idOf(root)}>${idOf(to)}>${extra.trigger}>${(extra.pseudo || []).join()}${extra.layer ? `>${idOf(from)}>${extra.layer.key}` : ''}`;
     if (seen.has(k)) return; seen.add(k);
     const base = flat(root);
-    let { changes, shows, hides } = diffSpecs(base.styles, flat(to).styles);
+    // back to the default variant (a menu closing): what changes is the way back from the state it was in
+    let { changes, shows, hides } = to === root && from !== root ? diffSpecs(flat(from).styles, base.styles) : diffSpecs(base.styles, flat(to).styles);
     // leave out layers hidden in every instance in this frame (an icon switched off by a property).
     // Layers are matched by override key, not name: a swapped icon keeps its key but not its name.
     // A layer only counts as hidden where its parent is shown as layers; under a swapped parent or
@@ -317,8 +320,34 @@ export function variantStates(doc, converter, ConverterClass) {
     states.push({
       component: info.name, componentId: info.setId || idOf(root),
       from: doc.variantProps(root) || { name: root.name }, via: from !== root ? (doc.variantProps(from) || { name: from.name }) : undefined,
-      to: doc.variantProps(to) || { name: to.name }, ...extra, changes, shows: shows.length ? shows : undefined, hides: hides.length ? hides : undefined,
+      to: doc.variantProps(to) || { name: to.name }, toId: idOf(to), fromId: idOf(root), ...extra, changes, shows: shows.length ? shows : undefined, hides: hides.length ? hides : undefined,
     });
+  };
+  // Layers inside a variant that switch the whole component to another of its variants: a nav item that
+  // opens its menu, a search button that turns the header into a search field, a list item that expands.
+  // Figma keeps these on the nested layer, not on the variant.
+  const nestedSwaps = v => {
+    const out = [], set = doc.componentSet(v);
+    if (!set) return out;
+    const stack = [...doc.children(v)];
+    while (stack.length) {
+      const x = stack.pop();
+      if (x.visible === false || x.phase === 'REMOVED') continue;
+      for (const it of describeInteractions(doc, x) || []) {
+        if (it.action !== 'SWAP_STATE' || !it.target) continue;
+        const tgt = doc.node(it.target.id);
+        if (tgt && tgt !== v && doc.componentSet(tgt) === set) out.push({ it, layer: x, tgt });
+      }
+      stack.push(...doc.children(x));
+    }
+    return out.reverse();
+  };
+  // the trigger layer's ids in this frame: the same layer (by override key) in each instance of the variant
+  const layerIds = (root, layer) => {
+    const key = keyOf(layer), ids = [];
+    const find = s => { if (s._key === key && s !== undefined) { ids.push(s.id); return; } for (const c of s.children || []) find(c); };
+    for (const s of converter.instanceSpecs?.get(idOf(root)) || []) for (const c of s.children || []) find(c);
+    return ids;
   };
   for (const [symId, info] of converter.components) {
     const root = doc.node(symId);
@@ -335,6 +364,14 @@ export function variantStates(doc, converter, ConverterClass) {
         const chain = ps ? pseudo + ps : null;
         push(root, info, node, tgt, { trigger: it.trigger, triggerText: it.triggerText, source: 'prototype', pseudo: chain && !pseudo.includes(ps) ? [chain] : (ps && !pseudo ? [ps] : undefined), delayMs: it.delayMs, transition: it.transition, durationMs: it.durationMs, easing: it.easing });
         if (ps && !visited.has(it.target.id)) { visited.add(it.target.id); queue.push({ node: tgt, pseudo: chain }); }
+      }
+      // a nested layer's trigger: needs JavaScript (or :has()), followed through the states it opens
+      for (const { it, layer, tgt } of nestedSwaps(node)) {
+        // in the variant this frame uses, the trigger's ids are the frame's; in another state, the variant's own
+        const ids = node === root ? layerIds(root, layer) : [];
+        const where = ids.length ? ids.slice(0, 3).join(', ') + (ids.length > 3 ? ` …+${ids.length - 3}` : '') : idOf(layer);
+        push(root, info, node, tgt, { trigger: it.trigger, triggerText: `${it.triggerText} on "${layer.name}" (${where})`, layer: { name: layer.name, key: keyOf(layer), id: idOf(layer), ids }, source: 'prototype', delayMs: it.delayMs, transition: it.transition, durationMs: it.durationMs, easing: it.easing });
+        if (!visited.has(idOf(tgt))) { visited.add(idOf(tgt)); queue.push({ node: tgt, pseudo }); }
       }
     }
     // 2) naming conventions

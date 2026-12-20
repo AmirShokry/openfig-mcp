@@ -5,7 +5,7 @@ import { join, dirname, resolve } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 import { FigFile, FigDoc, Converter, TokenRegistry, toHtml } from '../src/index.mjs';
-import { parseNodeRef, cssColor, fontWeight } from '../src/util.mjs';
+import { parseNodeRef, normalizeRef, cssColor, fontWeight } from '../src/util.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fx = n => join(here, 'fixtures', n);
@@ -18,6 +18,10 @@ test('parseNodeRef handles ids, dashed ids and Figma URLs', () => {
   assert.equal(parseNodeRef('https://www.figma.com/proto/abc/x?node-id=4-15930&p=f'), '4:15930');
   assert.equal(parseNodeRef('https://www.figma.com/design/abc/x?node-id=13%3A37'), '13:37');
   assert.equal(parseNodeRef('Login screen'), null);
+  // a layer inside an instance, as Figma's "Copy link to selection" writes it
+  assert.equal(normalizeRef('https://www.figma.com/design/abc/x?node-id=I11-11510%3B7758-12316&t=k'), 'I11:11510;7758:12316');
+  assert.equal(normalizeRef('I11-11510;7758-12316'), 'I11:11510;7758:12316');
+  assert.equal(normalizeRef('MacBook Pro 14" - 4'), 'MacBook Pro 14" - 4');
 });
 
 test('color and weight helpers', () => {
@@ -125,6 +129,18 @@ test('linear gradient angle and stops follow the paint transform', () => {
   // rotated 90° = top→bottom
   const down = conv.paint({ type: 'GRADIENT_LINEAR', opacity: 1, stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 }, { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 }], transform: { m00: 0, m01: 1, m02: 0, m10: -1, m11: 0, m12: 1 } }, 100, 100);
   assert.equal(down, 'linear-gradient(180deg, #ff0000 0%, #0000ff 100%)');
+});
+
+test('a gradient stretch that changes colour and alpha is sampled as Figma blends it (unpremultiplied)', () => {
+  const conv = new Converter({ styleRef: () => null, doc: null });
+  const I = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+  const css = conv.paint({ type: 'GRADIENT_LINEAR', opacity: 1, stops: [{ color: { r: 0.2, g: 0.2, b: 0.2, a: 1 }, position: 0 }, { color: { r: 0, g: 0, b: 0, a: 0 }, position: 1 }], transform: I }, 200, 10);
+  // CSS alone would keep #333 all the way to transparent; Figma darkens the colour as it fades
+  assert.match(css, /rgba\(26, 26, 26, 0\.5\) 50%/);
+  assert.equal(css.match(/%/g).length, 9);
+  // only the alpha changes: CSS blends that the same way, so no extra stops
+  const fade = conv.paint({ type: 'GRADIENT_LINEAR', opacity: 1, stops: [{ color: { r: 0, g: 0, b: 0, a: 1 }, position: 0 }, { color: { r: 0, g: 0, b: 0, a: 0 }, position: 1 }], transform: I }, 200, 10);
+  assert.equal(fade, 'linear-gradient(90deg, #000000 0%, rgba(0, 0, 0, 0) 100%)');
 });
 
 const balanced = s => { let d = 0; for (const ch of s) { if (ch === '(') d++; else if (ch === ')') d--; if (d < 0) return false; } return d === 0; };
@@ -357,4 +373,36 @@ test('buttons: elements that do something and look like one, whatever they are c
   assert.deepEqual(tags(toHtml(node('Button', [base], { component: { name: 'Button' }, interactions: click })).html), ['button:Button', 'div:_Button base']);
   // plain names without behaviour stay divs
   assert.deepEqual(tags(toHtml(node('Frame 14', [text('Shop Now')])).html), ['div:Frame 14']);
+});
+
+test('only the last few parsed files stay in memory (OPENFIG_MCP_MAX_FILES)', async () => {
+  const { loadFig } = await import('../src/doc.mjs');
+  const before = process.env.OPENFIG_MCP_MAX_FILES;
+  process.env.OPENFIG_MCP_MAX_FILES = '1';
+  try {
+    const a = await loadFig(fx('basic-shapes.fig'));
+    assert.equal(await loadFig(fx('basic-shapes.fig')), a, 'reused while it is the latest');
+    await loadFig(fx('clip-test.fig'));
+    assert.notEqual(await loadFig(fx('basic-shapes.fig')), a, 'evicted by the next file, parsed again');
+  } finally {
+    if (before === undefined) delete process.env.OPENFIG_MCP_MAX_FILES; else process.env.OPENFIG_MCP_MAX_FILES = before;
+  }
+});
+
+test('an id the file does not have explains what to do instead of opening the link', async () => {
+  const f = await FigFile.open(fx('basic-shapes.fig'));
+  assert.throws(() => f.findNode('https://www.figma.com/design/AbC123/My-Shop-App?node-id=99999-1'), e =>
+    /No node with id 99999:1/.test(e.message) && /"My Shop App"/.test(e.message) && /pass that name instead/.test(e.message) && /Save local copy/.test(e.message) && /Don't open the link/.test(e.message));
+});
+
+const INTERACTIVE = resolve(here, '..', '..', 'samples', '8 Interactive UI Designs (Community).fig');
+test('instances report what they change compared with their component', { skip: !existsSync(INTERACTIVE) && 'sample file not present' }, async () => {
+  const f = await FigFile.open(INTERACTIVE);
+  const r = await f.getFrame('1:33529', { write: false, render: false, maxChars: 1e7 });
+  // the icon is black in the component, grey in every use on this screen
+  assert.match(r.summary, /- dots-horizontal ×6 \(1:26691\)\n  changed per use: Icon: stroke 6\/6/);
+  assert.match(r.summary, /Avatar: hidden 7\/7/);
+  const find = (n, id) => n.id === id ? n : (n.children || []).reduce((x, c) => x || find(c, id), null);
+  assert.deepEqual(find(r.spec, '1:33924').component.changes, ['Icon: stroke → #a6a6a6']);
+  assert.ok(find(r.spec, '1:33925').component.changes.includes('Avatar ×6: hidden'));
 });
