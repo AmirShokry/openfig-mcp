@@ -1,6 +1,19 @@
 # Changelog
 
-## 0.4.4
+## 0.4.5
+
+### Fixed
+- **Memory use of verification**: the pixel comparison added in 0.4.4 (a 3×3 blur, the page behind a
+  transparent frame) kept five more copies of the screen in memory: verifying a 1920×8014 page peaked at
+  1.5 GB, against 0.9 GB in 0.4.3. The blur now runs three rows at a time and the images are reused: the
+  same check peaks at about 0.9 GB, with the same report and images.
+- **Memory kept after rendering**: the PNG renderer (resvg, WebAssembly) kept the memory of its largest
+  render for as long as the server ran (about 350 MB after one full-page `get_frame` or verification).
+  It now runs in a worker thread that ends when rendering stops, which gives that memory back: a server
+  that has built and verified pages goes back to the size of the files it has open.
+- **Very large frames**: a frame above 16 million pixels (a board of screens laid side by side) is
+  compared scaled down. At 1:1, one of 18920×6349 took 6 GB and a minute, and Chrome could not capture an
+  image that wide. Positions, styles and texts are still compared exactly; the report gives the scale.
 
 Agents tested on full designs (hover overlays beside the screen, a header whose menus are variants, three
 widths, a 1920×8014 page) built and verified the frame and stopped there. They missed what the design
