@@ -279,6 +279,9 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
   // the elements the call names (selector, steps) say which one when a part is used on several screens
   const named = [...(steps || []).map(s => s?.selector), selector].flatMap(s => [...String(s || '').matchAll(/data-figma-id=\\?["']?([^"'\\\]]+)/g)].map(m => m[1]));
   const screen = screenOf(fig.doc, named, node) || screenFor(fig.doc, node, ref);
+  // pixels per CSS pixel in the pixel comparison: 1, except for a frame larger than MAX_COMPARE_PX (a board of
+  // screens laid side by side), compared scaled down: at 1:1 its images alone take gigabytes
+  const ps = Math.min(1, Math.max(0.01, Math.floor(100 * Math.sqrt(MAX_COMPARE_PX / (W * H))) / 100));
   const browser = await chromium.launch({ executablePath: exe, headless: true });
   try {
     let vh = Math.max(H, 240);
@@ -286,7 +289,7 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       vh = Math.max(H, Math.min(Math.ceil(screen.size.y), 800), 240);
       if (W >= screen.size.x - 1 && H >= 480 && H < vh) vh = H; // a full-width, screen-tall state (a menu, a modal)
     }
-    const page = await browser.newPage({ viewport: { width: Math.max(W, Math.ceil(screen?.size.x || 0), 320), height: vh }, deviceScaleFactor: 1 });
+    const page = await browser.newPage({ viewport: { width: Math.max(W, Math.ceil(screen?.size.x || 0), 320), height: vh }, deviceScaleFactor: ps });
     // what the page itself reports: errors in the console, requests that fail (fonts, images, styles)
     const errors = new Set(), failed = new Set();
     const firstLine = s => String(s).split(/\r?\n/)[0];
@@ -462,10 +465,18 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
     const fontsMissing = families.filter(f => !fontAvail[f]);
     // pixels vs the render from Figma's geometry. Where the design is transparent (a frame without a fill,
     // an overlay) it shows what is behind it, as it does in the app: the design is laid over the page there.
-    const design = PNG.sync.read(await svgToPng(swapped ? await nodeToSvg(fig.doc, swapped.inst.node, { ctx: swapped.inst.ctx, conv: swapped.conv }) : await nodeToSvg(fig.doc, node, { ctx }), { scale: 1 }));
+    const design = PNG.sync.read(await svgToPng(swapped ? await nodeToSvg(fig.doc, swapped.inst.node, { ctx: swapped.inst.ctx, conv: swapped.conv }) : await nodeToSvg(fig.doc, node, { ctx }), { scale: ps }));
     const img = PNG.sync.read(shot);
+    // a full screen is tens of MB per copy (1920x8000 RGBA: 61 MB): images are reused where they can be
     const fit = (im, w, h) => { const o = new Uint8ClampedArray(w * h * 4); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const sx = Math.min(im.width - 1, Math.floor(x * im.width / w)), sy = Math.min(im.height - 1, Math.floor(y * im.height / h)); const i = (sy * im.width + sx) * 4, j = (y * w + x) * 4, a = im.data[i + 3] / 255; for (let c = 0; c < 3; c++) o[j + c] = im.data[i + c] * a + 255 * (1 - a); o[j + 3] = 255; } return { data: o, width: w, height: h }; };
-    const B = fit(img, design.width, design.height);
+    // fit, in the image's own memory when it is already that size (nothing else reads its pixels after)
+    const fitOwn = (im, w, h) => {
+      if (im.width !== w || im.height !== h) return fit(im, w, h);
+      const o = new Uint8ClampedArray(im.data.buffer, im.data.byteOffset, w * h * 4);
+      for (let i = 0; i < o.length; i += 4) { const a = o[i + 3] / 255; for (let c = 0; c < 3; c++) o[i + c] = o[i + c] * a + 255 * (1 - a); o[i + 3] = 255; }
+      return { data: o, width: w, height: h };
+    };
+    const B = fitOwn(img, design.width, design.height);
     let clear = 0;
     for (let i = 3; i < design.data.length; i += 4) if (design.data[i] < 250) clear++;
     // what the page shows behind the frame's element (hidden for a moment), for the design's transparent parts
@@ -474,26 +485,32 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       try {
         const clip = dom.union || await page.evaluate(q => { const r = document.querySelector(q).getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }; }, sel);
         await page.evaluate(q => { const e = document.querySelector(q); e.setAttribute('data-openfig-vis', e.style.visibility || ''); e.style.visibility = 'hidden'; }, sel);
-        back = fit(PNG.sync.read(await page.screenshot({ clip, fullPage: true })), design.width, design.height);
+        back = fitOwn(PNG.sync.read(await page.screenshot({ clip, fullPage: true })), design.width, design.height);
         await page.evaluate(q => { const e = document.querySelector(q); e.style.visibility = e.getAttribute('data-openfig-vis'); e.removeAttribute('data-openfig-vis'); }, sel);
       } catch { back = null; }
     }
-    const A = { data: new Uint8ClampedArray(B.data.length), width: design.width, height: design.height };
+    // design.png keeps the design's transparency: encoded now, as the design is laid over the page in its memory
+    const designPng = outDir ? PNG.sync.write(design) : null;
+    const A = { data: new Uint8ClampedArray(design.data.buffer, design.data.byteOffset, design.width * design.height * 4), width: design.width, height: design.height };
     for (let i = 0; i < A.data.length; i += 4) {
-      const a = design.data[i + 3] / 255;
-      for (let c = 0; c < 3; c++) A.data[i + c] = design.data[i + c] * a + (back ? back.data[i + c] : 255) * (1 - a);
+      const a = A.data[i + 3] / 255;
+      for (let c = 0; c < 3; c++) A.data[i + c] = A.data[i + c] * a + (back ? back.data[i + c] : 255) * (1 - a);
       A.data[i + 3] = 255;
     }
+    back = null;
     // compared after a 3×3 blur: image resampling and anti-aliasing (a photo scaled by another filter) aren't differences
-    const Ab = blur3(A), Bb = blur3(B);
+    const rowA = blurredRows(A), rowB = blurredRows(B);
     const diff = new PNG({ width: design.width, height: design.height });
     const mask = new Uint8Array(design.width * design.height);
     let bad = 0;
-    for (let i = 0, p = 0; i < A.data.length; i += 4, p++) {
-      const q = p * 3, d = Math.max(Math.abs(Ab[q] - Bb[q]), Math.abs(Ab[q + 1] - Bb[q + 1]), Math.abs(Ab[q + 2] - Bb[q + 2]));
-      const g = (A.data[i] * 0.3 + A.data[i + 1] * 0.59 + A.data[i + 2] * 0.11) * 0.35 + 160;
-      if (d > 24) { bad++; mask[p] = 1; diff.data[i] = 255; diff.data[i + 1] = 0; diff.data[i + 2] = 0; } else { diff.data[i] = diff.data[i + 1] = diff.data[i + 2] = g; }
-      diff.data[i + 3] = 255;
+    for (let y = 0, i = 0, p = 0; y < design.height; y++) {
+      const Ab = rowA(y), Bb = rowB(y);
+      for (let q = 0; q < Ab.length; q += 3, i += 4, p++) {
+        const d = Math.max(Math.abs(Ab[q] - Bb[q]), Math.abs(Ab[q + 1] - Bb[q + 1]), Math.abs(Ab[q + 2] - Bb[q + 2]));
+        const g = (A.data[i] * 0.3 + A.data[i + 1] * 0.59 + A.data[i + 2] * 0.11) * 0.35 + 160;
+        if (d > 24) { bad++; mask[p] = 1; diff.data[i] = 255; diff.data[i + 1] = 0; diff.data[i + 2] = 0; } else { diff.data[i] = diff.data[i + 1] = diff.data[i + 2] = g; }
+        diff.data[i + 3] = 255;
+      }
     }
     // texts in a font the page doesn't have can't match pixel for pixel: counted apart
     let fontPx = 0;
@@ -501,14 +518,14 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       const lost = new Set(fontsMissing);
       for (const b of expected.values()) {
         if (b.type !== 'TEXT' || !lost.has(b.font) || b.rotated) continue;
-        const x0 = Math.max(0, Math.floor(b.x - 2)), y0 = Math.max(0, Math.floor(b.y - 2)), x1 = Math.min(design.width, Math.ceil(b.x + b.w + 2)), y1 = Math.min(design.height, Math.ceil(b.y + b.h + 2));
+        const x0 = Math.max(0, Math.floor(b.x * ps - 2)), y0 = Math.max(0, Math.floor(b.y * ps - 2)), x1 = Math.min(design.width, Math.ceil((b.x + b.w) * ps + 2)), y1 = Math.min(design.height, Math.ceil((b.y + b.h) * ps + 2));
         for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const p = y * design.width + x; if (mask[p] === 1) { mask[p] = 2; fontPx++; } }
       }
       // and where the page draws them
       const ids = new Set([...expected].filter(([, b]) => b.type === 'TEXT' && lost.has(b.font)).map(([id]) => id));
       const fams = new Set(fontsMissing.map(f => f.toLowerCase()));
       const rects = textRuns.filter(t => fams.has(t.fam) || ids.has(t.id)).map(t => [t.x, t.y, t.w, t.h]);
-      const k = design.width / img.width;
+      const k = design.width * ps / img.width; // the page's CSS pixels -> the design image's
       for (const [x, y, w, h] of rects) {
         const x0 = Math.max(0, Math.floor(x * k - 2)), y0 = Math.max(0, Math.floor(y * k - 2)), x1 = Math.min(design.width, Math.ceil((x + w) * k + 2)), y1 = Math.min(design.height, Math.ceil((y + h) * k + 2));
         for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const p = yy * design.width + xx; if (mask[p] === 1) { mask[p] = 2; fontPx++; } }
@@ -519,14 +536,14 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
     // where the differences are, by layer, and which layers verification could check but nobody tagged
     const rootId = [...expected].find(([, b]) => !b.parent)?.[0];
     const taggedIds = new Set(dom.els.map(e => e.id).filter(id => expected.has(id)));
-    const regions = diffRegions(mask, design.width, design.height, expected, { tagged: taggedIds, fontsMissing: new Set(fontsMissing) });
+    const regions = diffRegions(mask, design.width, design.height, expected, { tagged: taggedIds, fontsMissing: new Set(fontsMissing), scale: ps });
     const coverage = matchedOn ? null : coverageOf(checkableLayers(expected, rootId, W, H), taggedIds, expected, rootId);
     const unknownTags = [...new Set(dom.els.filter(e => e.id && !expected.has(e.id) && e.id !== dom.rootId).map(e => e.id))];
     const files = {};
     if (outDir) {
       mkdirSync(outDir, { recursive: true });
       writeFileSync(files.page = join(outDir, 'implementation.png'), shot);
-      writeFileSync(files.design = join(outDir, "design.png"), PNG.sync.write(design));
+      writeFileSync(files.design = join(outDir, "design.png"), designPng);
       writeFileSync(files.diff = join(outDir, 'diff.png'), PNG.sync.write(diff));
     }
     const tagged = dom.els.filter(e => expected.has(e.id)).length;
@@ -543,7 +560,7 @@ export async function verifyImplementation(fig, ref, target, { selector, toleran
       url, selector: sel, steps: stepsRun, matchedOn, frame: { id: frameId || ref, name: node.name, size: [FW, FH] }, page: { size: [+dom.w.toFixed(2), +dom.h.toFixed(2)], sizeOk },
       geometry: { tagged, compared: matched, withinTolerance: within, tolerance, deviations, textMeasuring },
       styles: { compared: styled, deviations: styleDiffs },
-      missingText, pixels: { similarity, differingPct: +(100 * bad / (design.width * design.height)).toFixed(2), fontPct: +(100 * fontPx / (design.width * design.height)).toFixed(2), transparentPct: +(100 * clear / (design.width * design.height)).toFixed(1), regions }, files,
+      missingText, pixels: { similarity, differingPct: +(100 * bad / (design.width * design.height)).toFixed(2), fontPct: +(100 * fontPx / (design.width * design.height)).toFixed(2), transparentPct: +(100 * clear / (design.width * design.height)).toFixed(1), regions, ...(ps < 1 && { scale: ps }) }, files,
       fonts: { missing: fontsMissing }, coverage, unknownTags,
     };
   } finally { await browser.close(); }
@@ -651,18 +668,28 @@ export function screenFor(doc, node, ref) {
   return null;
 }
 
-/** 3×3 box blur of an RGBA image's colors (Float32 RGB). */
-function blur3({ width: w, height: h, data }) {
-  const tmp = new Float32Array(w * h * 3), out = new Float32Array(w * h * 3);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const x0 = x > 0 ? x - 1 : 0, x1 = x < w - 1 ? x + 1 : w - 1, n = x1 - x0 + 1, o = (y * w + x) * 3;
-    for (let c = 0; c < 3; c++) { let s = 0; for (let k = x0; k <= x1; k++) s += data[(y * w + k) * 4 + c]; tmp[o + c] = s / n; }
-  }
-  for (let y = 0; y < h; y++) {
+/** The most pixels a verification compares at 1:1 (a 1920x8000 screen is 15.4 million). */
+export const MAX_COMPARE_PX = 16_000_000;
+
+/**
+ * 3×3 box blur of an RGBA image's colors (Float32 RGB), a row at a time: returns row(y), called for y = 0, 1, 2, …
+ * in order, which gives row y blurred. Holds three rows, not a blurred copy of the image.
+ */
+function blurredRows({ width: w, height: h, data }) {
+  const rows = [0, 1, 2].map(() => new Float32Array(w * 3)), out = new Float32Array(w * 3);
+  let done = -1; // the last row blurred horizontally (kept in rows[y % 3])
+  const across = (y, t) => {
+    for (let x = 0; x < w; x++) {
+      const x0 = x > 0 ? x - 1 : 0, x1 = x < w - 1 ? x + 1 : w - 1, n = x1 - x0 + 1, o = x * 3;
+      for (let c = 0; c < 3; c++) { let s = 0; for (let k = x0; k <= x1; k++) s += data[(y * w + k) * 4 + c]; t[o + c] = s / n; }
+    }
+  };
+  return y => {
     const y0 = y > 0 ? y - 1 : 0, y1 = y < h - 1 ? y + 1 : h - 1, n = y1 - y0 + 1;
-    for (let x = 0; x < w; x++) { const o = (y * w + x) * 3; for (let c = 0; c < 3; c++) { let s = 0; for (let k = y0; k <= y1; k++) s += tmp[(k * w + x) * 3 + c]; out[o + c] = s / n; } }
-  }
-  return out;
+    while (done < y1) { done++; across(done, rows[done % 3]); }
+    for (let x = 0; x < w; x++) { const o = x * 3; for (let c = 0; c < 3; c++) { let s = 0; for (let k = y0; k <= y1; k++) s += rows[k % 3][o + c]; out[o + c] = s / n; } }
+    return out;
+  };
 }
 
 const SHAPES = new Set(['VECTOR', 'BOOLEAN_OPERATION', 'ELLIPSE', 'STAR', 'LINE', 'REGULAR_POLYGON', 'RECTANGLE', 'ROUNDED_RECTANGLE']);
@@ -725,7 +752,7 @@ export function coverageOf(layers, tagged, boxes, rootId) {
  * Where the differing pixels are: connected regions of the diff (on an 8px grid), largest first, each named
  * by the smallest layer that contains it. mask: 1 = differs, 2 = differs inside a text whose font is missing.
  */
-export function diffRegions(mask, w, h, boxes, { tagged = new Set(), fontsMissing = new Set(), cell = 8, max = 8 } = {}) {
+export function diffRegions(mask, w, h, boxes, { tagged = new Set(), fontsMissing = new Set(), cell = 8, max = 8, scale = 1 } = {}) {
   const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell);
   const cnt = new Uint32Array(gw * gh), font = new Uint32Array(gw * gh);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const m = mask[y * w + x]; if (m) { const k = ((y / cell) | 0) * gw + ((x / cell) | 0); cnt[k]++; if (m === 2) font[k]++; } }
@@ -748,6 +775,8 @@ export function diffRegions(mask, w, h, boxes, { tagged = new Set(), fontsMissin
     regions.push({ x: x0 * cell, y: y0 * cell, w: Math.min(w, (x1 + 1) * cell) - x0 * cell, h: Math.min(h, (y1 + 1) * cell) - y0 * cell, px, fontOnly: fpx >= px * 0.9 });
   }
   regions.sort((a, b) => (a.fontOnly - b.fontOnly) || b.px - a.px);
+  // a mask of a scaled-down comparison: regions in the frame's pixels, like the layers
+  if (scale !== 1) for (const r of regions) { r.x = Math.round(r.x / scale); r.y = Math.round(r.y / scale); r.w = Math.round(r.w / scale); r.h = Math.round(r.h / scale); r.px = Math.round(r.px / scale / scale); }
   const list = [...boxes].filter(([, b]) => !b.rotated && b.w > 0 && b.h > 0);
   for (const r of regions.slice(0, max)) {
     const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
@@ -979,7 +1008,7 @@ export function verifyReport(r, { full = false } = {}) {
   L.push(`- Geometry: ${r.geometry.withinTolerance}/${r.geometry.compared} within ${r.geometry.tolerance}px of Figma${r.geometry.textMeasuring?.length ? `; ${r.geometry.textMeasuring.length} more differ only by how the browser measures text (hug-width texts up to 2px, and the boxes beside / around them by no more than that: expected with real fonts, nothing to fix${r.files?.report ? `, listed in ${r.files.report}` : ''})` : ''}`);
   L.push(`- Styles: ${r.styles.compared - r.styles.deviations.length}/${r.styles.compared} tagged elements render with Figma's radius, background, border, shadow, opacity and text style`);
   const px = r.pixels, own = +(px.differingPct - (px.fontPct || 0)).toFixed(2);
-  L.push(`- Pixels vs the design: similarity ${px.similarity} (1 = identical), ${px.differingPct}% of pixels differ visibly${px.fontPct ? ` (${px.fontPct}% inside texts drawn in a fallback font, ${own}% elsewhere)` : ''}${r.files.diff ? ` — diff image: ${r.files.diff} (red = different)` : ''}${px.transparentPct >= 5 ? `. ${px.transparentPct}% of the frame is transparent in the design: there the page behind it counts` : ''}`);
+  L.push(`- Pixels vs the design: similarity ${px.similarity} (1 = identical), ${px.differingPct}% of pixels differ visibly${px.fontPct ? ` (${px.fontPct}% inside texts drawn in a fallback font, ${own}% elsewhere)` : ''}${r.files.diff ? ` — diff image: ${r.files.diff} (red = different)` : ''}${px.transparentPct >= 5 ? `. ${px.transparentPct}% of the frame is transparent in the design: there the page behind it counts` : ''}${px.scale ? `. Compared at ${px.scale}× (a frame this large is compared scaled down): differences under ${Math.ceil(2 / px.scale)}px can be missed, verify each screen in it for those` : ''}`);
   if (r.fonts?.missing?.length) L.push(`- Fonts the page doesn't have (its texts are drawn in a fallback font): ${r.fonts.missing.join(', ')}. If the export has the files (assets/fonts, fonts.css), load them with @font-face; if not, they are missing on this machine: tell the user.`);
   if (r.missingText.length) L.push(`- Text missing from the page: ${r.missingText.slice(0, cap(15)).map(t => `"${t}"`).join(', ')}${r.missingText.length > cap(15) ? ` …+${r.missingText.length - 15}` : ''}`);
   const pr = r.problems || {};
